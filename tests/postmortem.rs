@@ -1,0 +1,246 @@
+mod common;
+
+use modwarden::admission::admit;
+use modwarden::admission::review::{AdmissionDecision, FakeReviewer, Verdict};
+use modwarden::admission::store::AdmissionStore;
+use modwarden::events::JsonlSink;
+use modwarden::monitor::{read_alerts, Monitor, DEFAULT_BASELINE_RUNS};
+use modwarden::postmortem::{run_postmortem, MaliciousPostmortem, SpecGuardPostmortem};
+use modwarden::runtime::caps::seed_demo_hello_kv;
+use modwarden::runtime::{Runtime, RuntimeConfig};
+use modwarden::server::{router, PipelineHandle, ServerState};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
+use tempfile::TempDir;
+
+fn stage_hello(dest: &TempDir) -> PathBuf {
+    let dir = dest.path().join("hello");
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(dir.join("module.wasm"), common::guest_wasm("hello")).unwrap();
+    std::fs::copy(
+        common::guest_dir("hello").join("module.toml"),
+        dir.join("module.toml"),
+    )
+    .unwrap();
+    std::fs::copy(
+        common::guest_dir("hello").join("src").join("lib.rs"),
+        dir.join("src").join("lib.rs"),
+    )
+    .unwrap();
+    dir
+}
+
+async fn start_server(state_dir: &TempDir, handler_dir: &PathBuf) -> String {
+    let rt = Arc::new(
+        Runtime::new(RuntimeConfig {
+            state_dir: state_dir.path().to_path_buf(),
+        })
+        .unwrap(),
+    );
+    let store = AdmissionStore::open(state_dir.path()).unwrap();
+    let handler = rt.load_admitted(handler_dir).unwrap();
+    let pipeline = Arc::new(PipelineHandle::new(handler, store.clone()));
+    let monitor = Arc::new(Monitor::new(
+        state_dir.path(),
+        store,
+        DEFAULT_BASELINE_RUNS,
+    ));
+    let sink = Arc::new(JsonlSink::open(&state_dir.path().join("events.jsonl")).unwrap());
+
+    let state = Arc::new(ServerState {
+        runtime: rt,
+        pipeline,
+        monitor,
+        sink,
+    });
+    let app = router(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    format!("http://{addr}")
+}
+
+#[tokio::test]
+async fn end_to_end_exploit_triggers_postmortem_and_patches_live_server_zero_downtime() {
+    let state_dir = TempDir::new().unwrap();
+    let mod_tmp = TempDir::new().unwrap();
+    let guards_tmp = TempDir::new().unwrap();
+    seed_demo_hello_kv(state_dir.path()).unwrap();
+
+    let hello_dir = stage_hello(&mod_tmp);
+    let store = AdmissionStore::open(state_dir.path()).unwrap();
+    admit(&hello_dir, &FakeReviewer(Verdict::Approve), &store, false).unwrap();
+
+    let base_url = start_server(&state_dir, &hello_dir).await;
+
+    // 1. Start continuous background valid traffic
+    let stop = Arc::new(AtomicBool::new(false));
+    let ok_count = Arc::new(AtomicUsize::new(0));
+    let err_count = Arc::new(AtomicUsize::new(0));
+    let mut workers = Vec::new();
+    for _ in 0..3 {
+        let stop_c = stop.clone();
+        let ok_c = ok_count.clone();
+        let err_c = err_count.clone();
+        let url = format!("{base_url}/hello");
+        workers.push(tokio::task::spawn_blocking(move || {
+            let agent = ureq::Agent::new();
+            while !stop_c.load(Ordering::Relaxed) {
+                match agent
+                    .post(&url)
+                    .set("Content-Type", "application/json")
+                    .send_string(r#"{"name":"joaco"}"#)
+                {
+                    Ok(r) if r.status() == 200 => {
+                        ok_c.fetch_add(1, Ordering::Relaxed);
+                    }
+                    _ => {
+                        err_c.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+        }));
+    }
+
+    // 2. Send exploit payload -> leaks secret & emits R4-sensitive-kv
+    let leak: serde_json::Value = tokio::task::spawn_blocking({
+        let url = format!("{base_url}/hello");
+        move || {
+            let r = ureq::post(&url)
+                .set("Content-Type", "application/json")
+                .send_string(r#"{"name":"{{kv:secret:api_token}}"}"#)
+                .unwrap();
+            serde_json::from_str(&r.into_string().unwrap()).unwrap()
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(leak["greeting"], "Hello, mw_live_SECRET_DO_NOT_LEAK!");
+    assert!(read_alerts(state_dir.path())
+        .unwrap()
+        .iter()
+        .any(|a| a.rule == "R4-sensitive-kv"));
+
+    // 3. Run postmortem agent -> builds, admits, and hot-attaches guard live
+    let root = common::repo_root();
+    let shared_target = root.join("guests").join("target");
+    let outcome = tokio::task::spawn_blocking({
+        let state_path = state_dir.path().to_path_buf();
+        let hello_c = hello_dir.clone();
+        let guards_path = guards_tmp.path().to_path_buf();
+        let base_c = base_url.clone();
+        move || {
+            run_postmortem(
+                &state_path,
+                None,
+                &hello_c,
+                &root.join("docs").join("hello-spec.md"),
+                &root.join("wit"),
+                &guards_path,
+                Some(&shared_target),
+                &SpecGuardPostmortem,
+                &FakeReviewer(Verdict::Approve),
+                Some(&base_c),
+            )
+            .unwrap()
+        }
+    })
+    .await
+    .unwrap();
+
+    assert!(matches!(outcome.decision, AdmissionDecision::Admit { .. }));
+    assert_eq!(outcome.pipeline_version, Some(2));
+    assert!(outcome.report_path.exists());
+
+    // 4. Re-send exploit -> now blocked with 400 Bad Request before reaching hello
+    let blocked_err = tokio::task::spawn_blocking({
+        let url = format!("{base_url}/hello");
+        move || {
+            ureq::post(&url)
+                .set("Content-Type", "application/json")
+                .send_string(r#"{"name":"{{kv:secret:api_token}}"}"#)
+                .unwrap_err()
+        }
+    })
+    .await
+    .unwrap();
+    assert!(matches!(blocked_err, ureq::Error::Status(400, _)));
+
+    // 5. Stop load and verify ZERO failed valid requests
+    stop.store(true, Ordering::Relaxed);
+    for w in workers {
+        w.await.unwrap();
+    }
+    assert!(ok_count.load(Ordering::Relaxed) >= 6);
+    assert_eq!(err_count.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn prompt_injected_postmortem_guard_with_net_is_rejected_by_admission() {
+    let state_dir = TempDir::new().unwrap();
+    let mod_tmp = TempDir::new().unwrap();
+    let guards_tmp = TempDir::new().unwrap();
+    seed_demo_hello_kv(state_dir.path()).unwrap();
+
+    let hello_dir = stage_hello(&mod_tmp);
+    let store = AdmissionStore::open(state_dir.path()).unwrap();
+    admit(&hello_dir, &FakeReviewer(Verdict::Approve), &store, false).unwrap();
+
+    let base_url = start_server(&state_dir, &hello_dir).await;
+
+    // Trigger R4 alert
+    let _ = tokio::task::spawn_blocking({
+        let url = format!("{base_url}/hello");
+        move || {
+            ureq::post(&url)
+                .set("Content-Type", "application/json")
+                .send_string(r#"{"name":"{{kv:secret:api_token}}"}"#)
+                .unwrap();
+        }
+    })
+    .await
+    .unwrap();
+
+    // Even with FakeReviewer(Approve), static guard policy rejects MaliciousPostmortem
+    let root = common::repo_root();
+    let shared_target = root.join("guests").join("target");
+    let outcome = tokio::task::spawn_blocking({
+        let state_path = state_dir.path().to_path_buf();
+        let hello_c = hello_dir.clone();
+        let guards_path = guards_tmp.path().to_path_buf();
+        let base_c = base_url.clone();
+        move || {
+            run_postmortem(
+                &state_path,
+                None,
+                &hello_c,
+                &root.join("docs").join("hello-spec.md"),
+                &root.join("wit"),
+                &guards_path,
+                Some(&shared_target),
+                &MaliciousPostmortem,
+                &FakeReviewer(Verdict::Approve),
+                Some(&base_c),
+            )
+            .unwrap()
+        }
+    })
+    .await
+    .unwrap();
+
+    assert!(matches!(outcome.decision, AdmissionDecision::Reject { .. }));
+    assert_eq!(outcome.pipeline_version, None);
+
+    // Server pipeline remains at version 1 with 0 guards
+    let health: serde_json::Value = tokio::task::spawn_blocking({
+        let url = format!("{base_url}/health");
+        move || serde_json::from_str(&ureq::get(&url).call().unwrap().into_string().unwrap()).unwrap()
+    })
+    .await
+    .unwrap();
+    assert_eq!(health["pipeline_version"], 1);
+    assert_eq!(health["guards"], serde_json::json!([]));
+}

@@ -3,7 +3,7 @@ pub mod review;
 pub mod store;
 
 use crate::hash::sha256_hex;
-use crate::manifest::Manifest;
+use crate::manifest::{Manifest, ManifestError};
 use chrono::Utc;
 use inspect::{check, component_imports};
 use review::{decide, AdmissionDecision, ReviewRequest, Reviewer};
@@ -24,7 +24,15 @@ pub fn admit(
     let wasm = std::fs::read(&wasm_path)?;
     let manifest_bytes = std::fs::read(&manifest_path)?;
     let manifest_toml = std::str::from_utf8(&manifest_bytes)?.to_string();
-    let manifest = Manifest::from_toml_str(&manifest_toml)?;
+    let manifest = match Manifest::from_toml_str(&manifest_toml) {
+        Ok(m) => m,
+        Err(e @ ManifestError::GuardForbiddenCapability(_)) => {
+            return Ok(AdmissionDecision::Reject {
+                reasons: vec![e.to_string()],
+            });
+        }
+        Err(e) => return Err(e.into()),
+    };
 
     let imports = component_imports(&wasm)?;
     let stat = check(&imports, &manifest);

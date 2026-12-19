@@ -4,5 +4,6 @@ pub mod hash;
 pub mod manifest;
 pub mod monitor;
 pub mod ollama;
+pub mod postmortem;
 pub mod runtime;
 pub mod server;
