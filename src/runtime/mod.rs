@@ -1,9 +1,11 @@
 pub mod caps;
 
+use crate::admission::store::AdmissionStore;
 use crate::events::{CallDecision, Cap, Event, EventKind, EventSink, TrapReason};
+use crate::hash::sha256_hex;
 use crate::manifest::Manifest;
 use chrono::Utc;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
@@ -51,6 +53,7 @@ pub struct PreparedModule {
 pub struct Runtime {
     engine: Engine,
     state_dir: PathBuf,
+    store: AdmissionStore,
     stop_ticker: Arc<AtomicBool>,
     ticker_handle: Option<JoinHandle<()>>,
 }
@@ -139,9 +142,12 @@ impl Runtime {
             }
         });
 
+        let store = AdmissionStore::open(&cfg.state_dir)?;
+
         Ok(Self {
             engine,
             state_dir: cfg.state_dir,
+            store,
             stop_ticker,
             ticker_handle: Some(ticker_handle),
         })
@@ -184,6 +190,48 @@ impl Runtime {
             component,
         };
         self.execute_prepared_with_id(&prepared, input, sink, run_id)
+    }
+
+    pub fn load_admitted(&self, module_dir: &Path) -> Result<Arc<PreparedModule>, RunError> {
+        let wasm_path = module_dir.join("module.wasm");
+        let manifest_path = module_dir.join("module.toml");
+
+        let wasm = std::fs::read(&wasm_path)
+            .map_err(|e| RunError::NotAdmitted(format!("missing module.wasm: {e}")))?;
+        let manifest_bytes = std::fs::read(&manifest_path)
+            .map_err(|e| RunError::NotAdmitted(format!("missing module.toml: {e}")))?;
+        let manifest_str = std::str::from_utf8(&manifest_bytes)
+            .map_err(|e| RunError::NotAdmitted(format!("invalid module.toml utf8: {e}")))?;
+        let manifest = Manifest::from_toml_str(manifest_str)
+            .map_err(|e| RunError::NotAdmitted(format!("invalid manifest: {e}")))?;
+
+        let wasm_sha = sha256_hex(&wasm);
+        let manifest_sha = sha256_hex(&manifest_bytes);
+
+        if self.store.is_quarantined(&wasm_sha) {
+            return Err(RunError::NotAdmitted("module is quarantined".to_string()));
+        }
+        let Some(rec) = self.store.lookup(&wasm_sha) else {
+            return Err(RunError::NotAdmitted("no admission record".to_string()));
+        };
+        if rec.manifest_sha256 != manifest_sha {
+            return Err(RunError::NotAdmitted(
+                "manifest hash mismatch after admission".to_string(),
+            ));
+        }
+
+        self.compile(&wasm, manifest, wasm_sha)
+            .map_err(|e| RunError::Load(e.to_string()))
+    }
+
+    pub fn run(&self, module_dir: &Path, input: &str, sink: Arc<dyn EventSink>) -> RunOutcome {
+        match self.load_admitted(module_dir) {
+            Ok(prepared) => self.execute_prepared(&prepared, input, sink),
+            Err(err) => RunOutcome {
+                run_id: Uuid::new_v4(),
+                result: Err(err),
+            },
+        }
     }
 
     pub fn execute_prepared(
