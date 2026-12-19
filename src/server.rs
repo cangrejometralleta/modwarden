@@ -3,6 +3,7 @@ use crate::events::{EventSink, MemorySink};
 use crate::manifest::ModuleRole;
 use crate::monitor::Monitor;
 use crate::runtime::{PreparedModule, RunError, Runtime};
+use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::routing::{get, post};
@@ -137,8 +138,32 @@ async fn get_pipeline(State(state): State<Arc<ServerState>>) -> Json<Value> {
 
 async fn attach_guard(
     State(state): State<Arc<ServerState>>,
-    Json(req): Json<AttachGuardRequest>,
+    body: Bytes,
 ) -> (StatusCode, Json<Value>) {
+    let val: Value = match serde_json::from_slice::<Value>(&body) {
+        Ok(v) if v.is_object() => v,
+        Ok(_) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "expected JSON object" })),
+            );
+        }
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": format!("invalid json: {e}") })),
+            );
+        }
+    };
+    let req: AttachGuardRequest = match serde_json::from_value(val) {
+        Ok(r) => r,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": format!("invalid request: {e}") })),
+            );
+        }
+    };
     let rt = state.runtime.clone();
     let dir = PathBuf::from(&req.module_dir);
     let loaded = tokio::task::spawn_blocking(move || rt.load_admitted(&dir)).await;
@@ -177,8 +202,32 @@ async fn attach_guard(
 
 async fn post_hello(
     State(state): State<Arc<ServerState>>,
-    Json(req): Json<HelloRequest>,
+    body: Bytes,
 ) -> (StatusCode, Json<Value>) {
+    let val: Value = match serde_json::from_slice::<Value>(&body) {
+        Ok(v) if v.is_object() => v,
+        Ok(_) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "expected JSON object" })),
+            );
+        }
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": format!("invalid json: {e}") })),
+            );
+        }
+    };
+    let req: HelloRequest = match serde_json::from_value(val) {
+        Ok(r) => r,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": format!("invalid request: {e}") })),
+            );
+        }
+    };
     let snap = state.pipeline.snapshot();
     let mut current_input = req.name.clone();
 

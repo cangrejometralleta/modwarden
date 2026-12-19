@@ -240,3 +240,36 @@ async fn zero_downtime_under_concurrent_load_during_guard_hot_attach() {
     assert_eq!(health["pipeline_version"], 2);
     assert_eq!(health["guards"], serde_json::json!(["guard-template"]));
 }
+
+#[tokio::test]
+async fn malformed_json_and_array_root_return_400_json_error() {
+    let state_dir = TempDir::new().unwrap();
+    let mod_tmp = TempDir::new().unwrap();
+    seed_demo_hello_kv(state_dir.path()).unwrap();
+
+    let hello_dir = stage_built_guest("hello", "hello", &mod_tmp, "hello");
+    let store = AdmissionStore::open(state_dir.path()).unwrap();
+    admit(&hello_dir, &FakeReviewer(Verdict::Approve), &store, false).unwrap();
+
+    let (base_url, _) = start_test_server(&state_dir, &hello_dir).await;
+
+    for raw in ["", "{", "null", "[\"joaco\"]", "{}", "{\"name\": 123}"] {
+        let url = format!("{base_url}/hello");
+        let payload = raw.to_string();
+        let (status, body) = tokio::task::spawn_blocking(move || {
+            match ureq::post(&url)
+                .set("Content-Type", "application/json")
+                .send_string(&payload)
+            {
+                Ok(r) => (r.status(), r.into_string().unwrap()),
+                Err(ureq::Error::Status(s, r)) => (s, r.into_string().unwrap()),
+                Err(e) => panic!("unexpected error: {e}"),
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(status, 400, "expected 400 for {raw:?}, got {status}: {body}");
+        let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert!(parsed.get("error").and_then(|v| v.as_str()).is_some());
+    }
+}
