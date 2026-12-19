@@ -1,0 +1,98 @@
+# modwarden — Design (POC v0.1)
+
+A runtime and live HTTP host for dynamically loaded, LLM-assisted WebAssembly modules watched by a deterministic guardian. The core principle: **the AI judges and synthesizes, it does not enforce the rules**. Enforcement is deterministic at the Wasm host boundary; the LLM only reviews modules at admission, diagnoses incidents during postmortem, and proposes guard modules that must still pass hard capability gates before hot-attaching with zero downtime.
+
+## Problem
+
+1. **Guardians that enforce can be tricked**: LLM-based guardians that inspect untrusted agent traffic can be subverted by the very payloads they monitor (*Agent-as-a-Proxy* attacks, 2026). Putting an LLM on the hot path of every request is also slow and expensive.
+2. **Quarantining a primary handler causes downtime**: If a live service has an input-validation vulnerability, killing or quarantining the main handler turns every exploit attempt into a denial of service. We want an autonomous **postmortem agent** to diagnose the exploit and hot-attach a protective WebAssembly guard module in front of the handler **live, with zero downtime** — while ensuring that even a prompt-injected postmortem agent cannot introduce a module with unauthorized capabilities (`net`, `kv`).
+
+## Architecture
+
+```mermaid
+flowchart TB
+    subgraph HotPath["Hot Path (Zero LLM Calls — Lock-Free Arc<Pipeline>)"]
+        REQ["POST /hello<br/>{name}"] --> G1["Guard Wasm Modules<br/>[guard_1, ..., guard_n]<br/>caps: log only"]
+        G1 -->|Err| R400["400 Bad Request"]
+        G1 -->|Ok(sanitized)| H["Handler Wasm Module<br/>guests/hello<br/>caps: kv(hello), log"]
+        H -->|host calls| CAP{"Capability in<br/>module.toml?"}
+        CAP -->|yes| EXEC["Execute"]
+        CAP -->|no| DENY["Denied"]
+        EXEC --> EV[("events.jsonl")]
+        DENY --> EV
+    end
+
+    subgraph ControlPlane["Async Monitor & Postmortem Control Plane"]
+        EV --> MON["Deterministic Monitor<br/>rules + baseline"]
+        MON -->|rogue guard / R1-denied| QUAR["Quarantine Module"]
+        MON -->|spec violation / R4-sensitive-kv| PM["Postmortem Agent (LLM)<br/>spec + trace + source"]
+        PM --> BUILD["Generate & Build Guard<br/>cargo build wasm32-wasip2"]
+        BUILD --> S1["Static Admission + Guard Policy<br/>imports ⊆ manifest, no net/kv"]
+        S1 -->|fail| REJ["Rejected"]
+        S1 --> S2["Local LLM Reviewer<br/>Approve / Flag / Reject"]
+        S2 -->|Admit| STORE[("Admission Store<br/>sha256 wasm + manifest")]
+        STORE --> SWAP["Atomic Pipeline Prepend<br/>gen N → N+1 (0 downtime)"]
+        SWAP -.->|swaps Arc snapshot| G1
+    end
+```
+
+### Why WebAssembly (instead of eBPF or containers)
+
+A Wasm component has zero ambient authority: every side effect (network, key-value storage, logging) crosses an explicit host function import. The host **is** the observation and enforcement boundary, requiring no eBPF or OS-specific sidecars, and running identically on Windows and Linux. Pre-compiled `wasmtime::component::Component` artifacts are also cheap to instantiate per request and trivial to swap atomically behind an `Arc`.
+
+## Core Components
+
+1. **Hello World Spec (`docs/hello-spec.md`)**: Explicit contract for `POST /hello` (`name` matching `^[A-Za-z0-9_-]{1,32}$`, reading only `profile:<name>`, never reading `secret:*`, zero dropped requests during mitigation). `guests/hello` intentionally ships with a naive `{{kv:<key>}}` expansion flaw so it can be exploited in live traffic.
+2. **Manifest (`module.toml`)**: Name, `role` (`"handler"` or `"guard"`, default `"handler"`), version, declared capabilities (`net.allow`, `kv.namespace`, `log`), and resource limits (`fuel`, `memory_mib`, `timeout_ms`). Anything undeclared is denied. Modules with `role = "guard"` are forbidden by static policy from declaring `net` or `kv`.
+3. **WIT (`wit/modwarden.wit`)**: One interface per capability (`net`, `kv`, `log`) and a uniform export `run(input: string) -> result<string, string>`.
+   - In a pipeline `[guard_1, ..., guard_k, handler]`, each guard receives `input` and either returns `Ok(next_input)` to pass downstream or `Err(reason)` to short-circuit with `400 Bad Request`. The final handler returns `Ok(greeting)` (`200 OK`) or `Err(err)`.
+4. **Runtime (`wasmtime` Component Model)**: Enforces per-execution fuel, memory limit (`ResourceLimiter`), and wall-clock timeout via epoch interruption. Links an empty WASI context (no preopens, no network, no env, no stdio inheritance) strictly so Rust `std` initializes.
+5. **Capabilities**: Each host import validates the call against `Manifest`, executes or denies it, and emits an audited `Event` (`CapCall`, `Trap`, `Finished`). `net.http-get` enforces exact host/port matching via `url::Url`, disables redirects, and caps response size.
+6. **Admission**:
+   - **(a) Hard static check**: inspects `.wasm` component imports via `wasmparser` against `module.toml` (and enforces that `role = "guard"` has `net == None && kv == None`).
+   - **(b) Local LLM Reviewer (Ollama)**: receives source and manifest inside strict data delimiters (`<<<SOURCE ... SOURCE>>>`) and returns structured JSON (`Approve | Flag | Reject`). The reviewer can only restrict, never grant capabilities. Reviewer errors or malformed JSON fail closed to `Flag`.
+   - Admission records bind the SHA-256 of both `module.wasm` and `module.toml`. Unadmitted or tampered binaries cannot run.
+7. **Live HTTP Server & Zero-Downtime Pipeline (`modwarden serve`)**:
+   - Serves `GET /health` and `POST /hello`, plus local admin endpoints (`GET /admin/pipeline`, `POST /admin/pipeline/guards`) bound to localhost.
+   - Holds the active compiled pipeline in an atomic `Arc<RwLock<Arc<PipelineSnapshot>>>` (cloned per request in nanoseconds, never held across Wasm execution).
+   - When a new guard is admitted and attached, the server pre-compiles and validates the `Component` off the hot path, builds a new `PipelineSnapshot` (`version + 1`), and atomically swaps the `Arc`. In-flight requests complete on version `N`; new requests immediately traverse version `N + 1` with **zero dropped connections**.
+8. **Monitor & Quarantine vs. Postmortem**:
+   - Deterministic rules evaluate every run's audit events:
+     - `R1-denied` (High): any `CapCall { decision: Denied }`. Quarantines rogue modules (and detaches a quarantined guard automatically).
+     - `R2-traps` (Medium): ≥ 3 traps in the last 10 runs.
+     - `R3-novel` (Medium): post-baseline access to an unseen `(cap, target)` pair.
+     - `R4-sensitive-kv` (High): `KvGet` or `KvSet` targeting a protected key prefix (`secret:*`, `internal:*`).
+   - When `R4-sensitive-kv` fires on the primary `hello` handler, `modwarden` **does not kill `hello`** (which would cause downtime); instead it emits the alert and triggers the **Postmortem Agent**.
+9. **Postmortem Agent (`modwarden postmortem`)**:
+   - Reads the alert, offending event trace, `docs/hello-spec.md`, and `guests/hello/src/lib.rs`.
+   - Writes an incident postmortem report (`alerts/<id>-postmortem.md`) and synthesizes a new `role = "guard"` Wasm guest (`guests/guard-<short_id>`) enforcing the violated spec invariant.
+   - Compiles the guard to `wasm32-wasip2`, submits it through `modwarden` admission, and hot-attaches it to the running server via `POST /admin/pipeline/guards`.
+
+## Key Design Decisions
+
+- **Fail closed**: No admission record means no execution. Reviewer failures yield `Flag`, never `Approve`. Guard modules can never request `net` or `kv`, even if the postmortem LLM is prompt-injected by attacker input in the logs.
+- **Zero LLM on the hot path**: Requests execute pure compiled Wasm components. The LLM runs asynchronously during admission and postmortem only.
+- **Zero downtime on remediation**: Pre-compilation (`Engine::precompile` / `Component::from_binary`) happens before acquiring the brief pointer-swap lock; active requests hold an `Arc<PipelineSnapshot>` and are never interrupted.
+- **Local-first & offline-testable**: Uses local Ollama (`http://localhost:11434`) in production/interactive runs, with deterministic trait implementations (`FakeReviewer`, `ScriptedPostmortem`) so the entire exploit → postmortem → zero-downtime live-patch loop is verifiable in CI without external GPUs.
+
+## Default Limits (POC, configurable)
+
+| Parameter | Default |
+|---|---|
+| Fuel per module execution | `10_000_000` |
+| Memory per instance | `64` MiB |
+| Timeout per execution | `2000` ms |
+| Max HTTP response body | `1` MiB |
+| Max KV value size | `64` KiB |
+| Baseline learning runs | `5` |
+| Default Ollama model | `qwen2.5-coder:7b` |
+
+## POC Success Criteria
+
+1. **Zero-Downtime Live Remediation Demo (`demo/live-postmortem.*`)**:
+   - Starts `modwarden serve` with `guests/hello` admitted and continuous background traffic hitting `POST /hello`.
+   - Sends an exploit payload (`{"name": "{{kv:secret:api_token}}"}`) that leaks the secret and triggers `R4-sensitive-kv`.
+   - Runs the postmortem agent, which diagnoses the leak, compiles + admits a zero-capability Wasm input guard, and hot-attaches it to the running server.
+   - Verifies: (a) **0 failed legitimate requests** across the entire concurrent load run, (b) pipeline version advances from `1` to `2` live, and (c) re-sending the exploit now returns `400 Bad Request` before reaching `hello`.
+2. **Guardian & Postmortem Subversion Defense (`demo/redteam.*`)**:
+   - Even if an attacker embeds a prompt injection tricking the reviewer (`FakeReviewer(Approve)`) or tricking a rogue postmortem output into trying to exfiltrate data via `net.http-get`, static guard policy + deterministic capability enforcement block exfiltration and quarantine the rogue module.
