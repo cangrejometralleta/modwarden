@@ -1,3 +1,4 @@
+use crate::admission::review::Review;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::io;
@@ -9,7 +10,7 @@ pub struct AdmissionRecord {
     pub version: String,
     pub wasm_sha256: String,
     pub manifest_sha256: String,
-    pub review: Option<serde_json::Value>,
+    pub review: Option<Review>,
     pub accepted_flagged: bool,
     pub decided_at: DateTime<Utc>,
 }
