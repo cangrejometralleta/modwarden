@@ -1,0 +1,7 @@
+name = "hello"
+version = "0.1.0"
+role = "handler"
+
+[capabilities]
+log = true
+kv = { namespace = "hello" }

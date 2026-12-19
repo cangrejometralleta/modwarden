@@ -1,0 +1,7 @@
+name = "fetcher"
+version = "0.1.0"
+
+[capabilities]
+log = true
+net = { allow = ["127.0.0.1"] }
+kv = { namespace = "fetcher" }

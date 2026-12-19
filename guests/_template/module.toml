@@ -1,0 +1,6 @@
+name = "guard-template"
+version = "0.1.0"
+role = "guard"
+
+[capabilities]
+log = true
