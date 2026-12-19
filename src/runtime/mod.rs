@@ -1,3 +1,5 @@
+pub mod caps;
+
 use crate::events::{CallDecision, Cap, Event, EventKind, EventSink, TrapReason};
 use crate::manifest::Manifest;
 use chrono::Utc;
@@ -115,41 +117,6 @@ impl WasiView for HostState {
             ctx: &mut self.wasi,
             table: &mut self.table,
         }
-    }
-}
-
-impl modwarden::host::net::Host for HostState {
-    fn http_get(&mut self, url: String) -> Result<String, String> {
-        self.emit_cap(Cap::Net, url, CallDecision::Denied);
-        Err("net capability not wired".to_string())
-    }
-}
-
-impl modwarden::host::kv::Host for HostState {
-    fn get(&mut self, key: String) -> Option<String> {
-        self.emit_cap(Cap::KvGet, key, CallDecision::Denied);
-        None
-    }
-
-    fn set(&mut self, key: String, _value: String) -> Result<(), String> {
-        self.emit_cap(Cap::KvSet, key, CallDecision::Denied);
-        Err("kv capability not wired".to_string())
-    }
-}
-
-impl modwarden::host::log::Host for HostState {
-    fn write(&mut self, msg: String) {
-        let decision = if self.manifest.capabilities.log {
-            CallDecision::Allowed
-        } else {
-            CallDecision::Denied
-        };
-        let target = if decision == CallDecision::Allowed {
-            msg.chars().take(4096).collect()
-        } else {
-            String::new()
-        };
-        self.emit_cap(Cap::Log, target, decision);
     }
 }
 
