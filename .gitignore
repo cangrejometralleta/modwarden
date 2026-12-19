@@ -1,3 +1,4 @@
 /target
 /guests/target
+/guests/*/module.wasm
 /.modwarden
