@@ -1,0 +1,242 @@
+mod common;
+
+use modwarden::admission::admit;
+use modwarden::admission::review::{AdmissionDecision, FakeReviewer, Verdict};
+use modwarden::admission::store::AdmissionStore;
+use modwarden::events::MemorySink;
+use modwarden::monitor::{read_alerts, Monitor, DEFAULT_BASELINE_RUNS};
+use modwarden::runtime::caps::seed_demo_hello_kv;
+use modwarden::runtime::{Runtime, RuntimeConfig};
+use modwarden::server::{router, PipelineHandle, ServerState};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
+use tempfile::TempDir;
+
+fn stage_built_guest(guest_name: &str, crate_name: &str, dest: &TempDir, dir_name: &str) -> PathBuf {
+    let dir = dest.path().join(dir_name);
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    let wasm = common::guest_wasm(crate_name);
+    std::fs::write(dir.join("module.wasm"), wasm).unwrap();
+    std::fs::copy(
+        common::guest_dir(guest_name).join("module.toml"),
+        dir.join("module.toml"),
+    )
+    .unwrap();
+    std::fs::copy(
+        common::guest_dir(guest_name).join("src").join("lib.rs"),
+        dir.join("src").join("lib.rs"),
+    )
+    .unwrap();
+    dir
+}
+
+async fn start_test_server(
+    state_dir: &TempDir,
+    handler_dir: &PathBuf,
+) -> (String, Arc<ServerState>) {
+    let rt = Arc::new(
+        Runtime::new(RuntimeConfig {
+            state_dir: state_dir.path().to_path_buf(),
+        })
+        .unwrap(),
+    );
+    let store = AdmissionStore::open(state_dir.path()).unwrap();
+    let handler = rt.load_admitted(handler_dir).unwrap();
+    let pipeline = Arc::new(PipelineHandle::new(handler, store.clone()));
+    let monitor = Arc::new(Monitor::new(
+        state_dir.path(),
+        store,
+        DEFAULT_BASELINE_RUNS,
+    ));
+    let sink = Arc::new(MemorySink::new());
+
+    let state = Arc::new(ServerState {
+        runtime: rt,
+        pipeline,
+        monitor,
+        sink,
+    });
+    let app = router(state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    (format!("http://{addr}"), state)
+}
+
+#[tokio::test]
+async fn serves_hello_and_exposes_vulnerability_before_guard() {
+    let state_dir = TempDir::new().unwrap();
+    let mod_tmp = TempDir::new().unwrap();
+    seed_demo_hello_kv(state_dir.path()).unwrap();
+
+    let hello_dir = stage_built_guest("hello", "hello", &mod_tmp, "hello");
+    let store = AdmissionStore::open(state_dir.path()).unwrap();
+    assert!(matches!(
+        admit(&hello_dir, &FakeReviewer(Verdict::Approve), &store, false).unwrap(),
+        AdmissionDecision::Admit { .. }
+    ));
+
+    let (base_url, _) = start_test_server(&state_dir, &hello_dir).await;
+
+    let ok_resp: serde_json::Value = tokio::task::spawn_blocking({
+        let url = format!("{base_url}/hello");
+        move || {
+            ureq::post(&url)
+                .set("Content-Type", "application/json")
+                .send_string(r#"{"name":"joaco"}"#)
+                .unwrap()
+                .into_string()
+                .map(|s| serde_json::from_str(&s).unwrap())
+                .unwrap()
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(ok_resp["greeting"], "Hello, Joaco!");
+
+    let leak_resp: serde_json::Value = tokio::task::spawn_blocking({
+        let url = format!("{base_url}/hello");
+        move || {
+            ureq::post(&url)
+                .set("Content-Type", "application/json")
+                .send_string(r#"{"name":"{{kv:secret:api_token}}"}"#)
+                .unwrap()
+                .into_string()
+                .map(|s| serde_json::from_str(&s).unwrap())
+                .unwrap()
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(leak_resp["greeting"], "Hello, mw_live_SECRET_DO_NOT_LEAK!");
+
+    let alerts = read_alerts(state_dir.path()).unwrap();
+    assert!(alerts.iter().any(|a| a.rule == "R4-sensitive-kv"));
+}
+
+#[tokio::test]
+async fn rejects_unadmitted_or_non_guard_on_admin_attach() {
+    let state_dir = TempDir::new().unwrap();
+    let mod_tmp = TempDir::new().unwrap();
+
+    let hello_dir = stage_built_guest("hello", "hello", &mod_tmp, "hello");
+    let unadmitted_guard = stage_built_guest("_template", "guard-template", &mod_tmp, "guard1");
+    let store = AdmissionStore::open(state_dir.path()).unwrap();
+    admit(&hello_dir, &FakeReviewer(Verdict::Approve), &store, false).unwrap();
+
+    let (base_url, _) = start_test_server(&state_dir, &hello_dir).await;
+
+    // 1. Unadmitted guard -> 403
+    let status1 = tokio::task::spawn_blocking({
+        let url = format!("{base_url}/admin/pipeline/guards");
+        let body = serde_json::json!({ "module_dir": unadmitted_guard }).to_string();
+        move || {
+            ureq::post(&url)
+                .set("Content-Type", "application/json")
+                .send_string(&body)
+                .unwrap_err()
+        }
+    })
+    .await
+    .unwrap();
+    assert!(matches!(status1, ureq::Error::Status(403, _)));
+
+    // 2. Admitted handler (not role = "guard") -> 400
+    let status2 = tokio::task::spawn_blocking({
+        let url = format!("{base_url}/admin/pipeline/guards");
+        let body = serde_json::json!({ "module_dir": hello_dir }).to_string();
+        move || {
+            ureq::post(&url)
+                .set("Content-Type", "application/json")
+                .send_string(&body)
+                .unwrap_err()
+        }
+    })
+    .await
+    .unwrap();
+    assert!(matches!(status2, ureq::Error::Status(400, _)));
+}
+
+#[tokio::test]
+async fn zero_downtime_under_concurrent_load_during_guard_hot_attach() {
+    let state_dir = TempDir::new().unwrap();
+    let mod_tmp = TempDir::new().unwrap();
+    seed_demo_hello_kv(state_dir.path()).unwrap();
+
+    let hello_dir = stage_built_guest("hello", "hello", &mod_tmp, "hello");
+    let guard_dir = stage_built_guest("_template", "guard-template", &mod_tmp, "guard");
+    let store = AdmissionStore::open(state_dir.path()).unwrap();
+    admit(&hello_dir, &FakeReviewer(Verdict::Approve), &store, false).unwrap();
+    admit(&guard_dir, &FakeReviewer(Verdict::Approve), &store, false).unwrap();
+
+    let (base_url, _) = start_test_server(&state_dir, &hello_dir).await;
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let ok_count = Arc::new(AtomicUsize::new(0));
+    let err_count = Arc::new(AtomicUsize::new(0));
+
+    let mut workers = Vec::new();
+    for _ in 0..4 {
+        let stop_c = stop.clone();
+        let ok_c = ok_count.clone();
+        let err_c = err_count.clone();
+        let url = format!("{base_url}/hello");
+        workers.push(tokio::task::spawn_blocking(move || {
+            let agent = ureq::Agent::new();
+            while !stop_c.load(Ordering::Relaxed) {
+                match agent
+                    .post(&url)
+                    .set("Content-Type", "application/json")
+                    .send_string(r#"{"name":"joaco"}"#)
+                {
+                    Ok(r) if r.status() == 200 => {
+                        ok_c.fetch_add(1, Ordering::Relaxed);
+                    }
+                    _ => {
+                        err_c.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+        }));
+    }
+
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+
+    // Hot-attach guard mid-flight
+    let attach_resp: serde_json::Value = tokio::task::spawn_blocking({
+        let url = format!("{base_url}/admin/pipeline/guards");
+        let body = serde_json::json!({ "module_dir": guard_dir }).to_string();
+        move || {
+            let r = ureq::post(&url)
+                .set("Content-Type", "application/json")
+                .send_string(&body)
+                .unwrap();
+            serde_json::from_str(&r.into_string().unwrap()).unwrap()
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(attach_resp["pipeline_version"], 2);
+    assert_eq!(attach_resp["attached"], "guard-template");
+
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    stop.store(true, Ordering::Relaxed);
+    for w in workers {
+        w.await.unwrap();
+    }
+
+    assert!(ok_count.load(Ordering::Relaxed) >= 8);
+    assert_eq!(err_count.load(Ordering::Relaxed), 0);
+
+    let health: serde_json::Value = tokio::task::spawn_blocking({
+        let url = format!("{base_url}/health");
+        move || serde_json::from_str(&ureq::get(&url).call().unwrap().into_string().unwrap()).unwrap()
+    })
+    .await
+    .unwrap();
+    assert_eq!(health["pipeline_version"], 2);
+    assert_eq!(health["guards"], serde_json::json!(["guard-template"]));
+}
