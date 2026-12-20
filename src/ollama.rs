@@ -49,7 +49,7 @@ impl OllamaClient {
         });
 
         let agent = ureq::AgentBuilder::new()
-            .timeout(Duration::from_secs(120))
+            .timeout(Duration::from_secs(300))
             .build();
 
         let body = serde_json::to_string(&payload)?;
