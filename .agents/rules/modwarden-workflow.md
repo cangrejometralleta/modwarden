@@ -27,14 +27,26 @@ trigger: always_on
   - `R1-denied` (High) quarantines rogue modules immediately and detaches quarantined guards.
   - `R4-sensitive-kv` (High) alerts without quarantining a `handler` so live remediation can proceed without downtime.
 
-## 3. Testing & Verification
+## 3. Rust API Design (Go / Dove Canon Patterns)
+
+Follow the Go API design patterns from `like-to-move-it` (`examples/school/go`):
+
+- **Three-beat functions & naming:** Keep functions to three beats (*Receive, Transform, Return*; explicit error checks do not count against the three) and name functions `verb_noun[_context]` (≤ 3 words). Give meaningful literals named constants.
+- **Wire contract (`src/wire.rs`):** All HTTP request/response DTOs (`*Body`, `*View`, `FailureView`) live in `src/wire.rs` and import zero HTTP framework or Wasmtime types. Never bind domain entities directly to the wire.
+- **Business faults & single status mapper (`src/faults.rs`, `src/app/status.rs`):** Domain and service code return `Fault` (`FaultKind` + caller-safe reason; `Unexpected` always masks internals with `"internal error"`). `read_fault_status` in `src/app/status.rs` is the **only** function in the codebase that maps a `Fault` to an HTTP status number.
+- **Framework-free Door & Libretto (`src/transport.rs`, `src/app/answers.rs`, `src/handler.rs`):**
+  - Handlers on `PipelineDoor` take `transport::Request` and return `Result<View, Fault>` — they never reference HTTP status codes, headers, or `axum`.
+  - Routes declare their happy status in `declare_pipeline_routes()` via `answer_with(STATUS_OK, ...)`, including an `unknown` fallback (`404` JSON `FailureView`).
+- **Isolated HTTP adapter (`src/server.rs`):** `src/server.rs` is the **only** file allowed to import `axum`; it bounds request bodies (`MAX_BODY_BYTES + 1`) and dispatches every request to `Libretto`.
+
+## 4. Testing & Verification
 
 Before committing any change:
 1. Run `cargo test --all` (covers `manifest`, `guests_build`, `runtime_limits`, `caps`, `admission_static`, `run_gate`, `review`, `monitor`, `live_pipeline`, `postmortem`, `cli`).
 2. For HTTP/API or pipeline changes, run the demos (`.\demo\redteam.ps1` and `.\demo\live-postmortem.ps1`, or `.sh` on Linux) and verify `valid_failed=0` and `400` JSON `{"error": "..."}` responses on invalid/malformed inputs.
 3. For Ollama changes, verify against local Ollama (`http://localhost:11434`) when a model is available.
 
-## 4. Git Versioning & Cleanliness
+## 5. Git Versioning & Cleanliness
 
 - Commit each logical unit of work atomically on `main` with a clear message so any change can be reverted cleanly (`git revert <sha>`).
 - Never commit build artifacts or runtime state: `/target`, `/guests/target`, `/guests/*/module.wasm`, and `/.modwarden` are gitignored.

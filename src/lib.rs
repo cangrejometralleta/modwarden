@@ -1,5 +1,8 @@
 pub mod admission;
+pub mod app;
 pub mod events;
+pub mod faults;
+pub mod handler;
 pub mod hash;
 pub mod manifest;
 pub mod monitor;
@@ -7,3 +10,5 @@ pub mod ollama;
 pub mod postmortem;
 pub mod runtime;
 pub mod server;
+pub mod transport;
+pub mod wire;

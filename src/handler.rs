@@ -1,0 +1,122 @@
+use crate::app::answers::answer_with;
+use crate::app::service::{PipelineService, PipelineState};
+use crate::app::status::STATUS_OK;
+use crate::app::validation::read_json_body;
+use crate::faults::{report_missing_record, Fault};
+use crate::transport::{Libretto, Request, Route};
+use crate::wire::{
+    AttachGuardBody, AttachGuardView, HealthView, HelloBody, HelloView, PipelineGuardView,
+    PipelineHandlerView, PipelineView,
+};
+use std::path::Path;
+use std::sync::Arc;
+
+pub const HEALTH_OK_STATUS: &str = "ok";
+pub const UNKNOWN_ROUTE_REASON: &str = "route not found";
+
+/// The Door: decodes wire payloads, calls one `PipelineService` method, and returns a wire view or `Fault`.
+/// Imports no HTTP server framework and no Wasm engine types.
+#[derive(Clone)]
+pub struct PipelineDoor {
+    pub service: Arc<PipelineService>,
+}
+
+impl PipelineDoor {
+    /// Declares the complete API Libretto: every door, its happy status, and the unknown-route fallback.
+    pub fn declare_pipeline_routes(&self) -> Libretto {
+        let h1 = self.clone();
+        let h2 = self.clone();
+        let h3 = self.clone();
+        let h4 = self.clone();
+        let h5 = self.clone();
+
+        Libretto {
+            routes: vec![
+                Route {
+                    method: "GET",
+                    pattern: "/health",
+                    handle: answer_with(STATUS_OK, move |req| h1.show_pipeline_health(req)),
+                },
+                Route {
+                    method: "POST",
+                    pattern: "/hello",
+                    handle: answer_with(STATUS_OK, move |req| h2.greet_hello_caller(req)),
+                },
+                Route {
+                    method: "GET",
+                    pattern: "/admin/pipeline",
+                    handle: answer_with(STATUS_OK, move |req| h3.show_pipeline_state(req)),
+                },
+                Route {
+                    method: "POST",
+                    pattern: "/admin/pipeline/guards",
+                    handle: answer_with(STATUS_OK, move |req| h4.attach_pipeline_guard(req)),
+                },
+            ],
+            unknown: answer_with(STATUS_OK, move |req| h5.refuse_unknown_route(req)),
+        }
+    }
+
+    /// Shows active liveness and pipeline generation.
+    pub fn show_pipeline_health(&self, _req: Request) -> Result<HealthView, Fault> {
+        let (version, guards) = self.service.read_active_health();
+        Ok(HealthView {
+            status: HEALTH_OK_STATUS.to_string(),
+            pipeline_version: version,
+            guards,
+        })
+    }
+
+    /// Greets a caller through the active Wasm guard-and-handler chain.
+    pub fn greet_hello_caller(&self, req: Request) -> Result<HelloView, Fault> {
+        let body: HelloBody = read_json_body(&req)?;
+        let greeting = self.service.greet_hello_caller(&body.name)?;
+        Ok(HelloView { greeting })
+    }
+
+    /// Shows administrative metadata for the active handler and attached guards.
+    pub fn show_pipeline_state(&self, _req: Request) -> Result<PipelineView, Fault> {
+        let state = self.service.read_pipeline_state();
+        Ok(render_pipeline_view(state))
+    }
+
+    /// Hot-attaches an admitted guard module to the live pipeline.
+    pub fn attach_pipeline_guard(&self, req: Request) -> Result<AttachGuardView, Fault> {
+        let body: AttachGuardBody = read_json_body(&req)?;
+        let (version, attached) = self
+            .service
+            .attach_admitted_guard(Path::new(&body.module_dir))?;
+        Ok(AttachGuardView {
+            pipeline_version: version,
+            attached,
+        })
+    }
+
+    /// Answers any request targeting an undeclared route.
+    pub fn refuse_unknown_route(&self, _req: Request) -> Result<(), Fault> {
+        Err(report_missing_record(UNKNOWN_ROUTE_REASON))
+    }
+}
+
+fn render_pipeline_view(state: PipelineState) -> PipelineView {
+    let guards = state
+        .guards
+        .into_iter()
+        .map(|g| PipelineGuardView {
+            name: g.name,
+            version: g.version,
+            sha256: g.sha256,
+            quarantined: g.quarantined,
+        })
+        .collect();
+
+    PipelineView {
+        pipeline_version: state.version,
+        handler: PipelineHandlerView {
+            name: state.handler_name,
+            version: state.handler_version,
+            sha256: state.handler_sha256,
+        },
+        guards,
+    }
+}
