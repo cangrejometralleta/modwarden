@@ -2,6 +2,9 @@
 name = "modwarden"
 version = "0.1.0"
 edition = "2021"
+license = "MIT"
+description = "Deterministic WebAssembly capability host with zero-downtime live postmortem guard synthesis"
+repository = "https://github.com/cangrejometralleta/modwarden"
 
 [lib]
 name = "modwarden"
