@@ -62,6 +62,10 @@ A Wasm component has zero ambient authority: every side effect (network, key-val
      - `traps` (Medium): ≥ 3 traps in the last 10 runs.
      - `novel-target` (Medium): post-baseline access to an unseen `(cap, target)` pair.
      - `sensitive-kv` (High): `KvGet` or `KvSet` targeting a protected key prefix (`secret:*`, `internal:*`).
+     - `memory-anomaly` (Medium): peak memory or fuel above 4x the baseline maximum.
+     - `taint-sink` (High): request input shapes a KV key prefix or net host.
+     - `disclosure` (High): the response contains a sensitive KV value read during the run, or control characters.
+     - Details for every rule: `docs/monitor-rules.md`.
    - When `sensitive-kv` fires on the primary `hello` handler, `modwarden` **does not kill `hello`** (which would cause downtime); instead it emits the alert and triggers the **Postmortem Agent**.
 9. **Postmortem Agent (`modwarden postmortem`)**:
    - Reads the alert, offending event trace, `docs/hello-spec.md`, and `guests/hello/src/lib.rs`.

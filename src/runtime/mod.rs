@@ -1,7 +1,9 @@
 pub mod caps;
 
 use crate::admission::store::AdmissionStore;
-use crate::events::{CallDecision, Cap, Event, EventKind, EventSink, TrapReason};
+use crate::events::{
+    CallDecision, Cap, Event, EventKind, EventSink, SensitiveRead, TrapReason,
+};
 use crate::hash::sha256_hex;
 use crate::manifest::Manifest;
 use chrono::Utc;
@@ -30,6 +32,8 @@ pub struct RuntimeConfig {
 pub struct RunOutcome {
     pub run_id: Uuid,
     pub result: Result<String, RunError>,
+    /// Values of sensitive KV keys read during the run; in memory only, never serialized.
+    pub sensitive_reads: Vec<SensitiveRead>,
 }
 
 #[derive(Debug, Error, Clone)]
@@ -61,6 +65,7 @@ pub struct Runtime {
 struct HostLimiter {
     max_bytes: usize,
     mem_denied: bool,
+    peak_bytes: usize,
 }
 
 impl ResourceLimiter for HostLimiter {
@@ -74,6 +79,7 @@ impl ResourceLimiter for HostLimiter {
             self.mem_denied = true;
             Ok(false)
         } else {
+            self.peak_bytes = self.peak_bytes.max(desired);
             Ok(true)
         }
     }
@@ -97,6 +103,7 @@ pub(crate) struct HostState {
     wasi: WasiCtx,
     table: ResourceTable,
     limiter: HostLimiter,
+    pub(crate) sensitive_reads: Vec<SensitiveRead>,
 }
 
 impl HostState {
@@ -181,6 +188,7 @@ impl Runtime {
                 return RunOutcome {
                     run_id,
                     result: Err(RunError::Load(e.to_string())),
+                    sensitive_reads: Vec::new(),
                 }
             }
         };
@@ -230,6 +238,7 @@ impl Runtime {
             Err(err) => RunOutcome {
                 run_id: Uuid::new_v4(),
                 result: Err(err),
+                sensitive_reads: Vec::new(),
             },
         }
     }
@@ -256,6 +265,7 @@ impl Runtime {
             return RunOutcome {
                 run_id,
                 result: Err(RunError::Load(e.to_string())),
+                sensitive_reads: Vec::new(),
             };
         }
         if let Err(e) =
@@ -267,6 +277,7 @@ impl Runtime {
             return RunOutcome {
                 run_id,
                 result: Err(RunError::Load(e.to_string())),
+                sensitive_reads: Vec::new(),
             };
         }
 
@@ -281,7 +292,9 @@ impl Runtime {
             limiter: HostLimiter {
                 max_bytes,
                 mem_denied: false,
+                peak_bytes: 0,
             },
+            sensitive_reads: Vec::new(),
         };
 
         let mut store = Store::new(&self.engine, state);
@@ -291,6 +304,7 @@ impl Runtime {
             return RunOutcome {
                 run_id,
                 result: Err(RunError::Load(e.to_string())),
+                sensitive_reads: Vec::new(),
             };
         }
         let ticks = (module.manifest.limits.timeout_ms / 10).max(1);
@@ -302,6 +316,7 @@ impl Runtime {
                 return RunOutcome {
                     run_id,
                     result: Err(RunError::Load(e.to_string())),
+                    sensitive_reads: Vec::new(),
                 }
             }
         };
@@ -310,6 +325,8 @@ impl Runtime {
         let elapsed_ms = started.elapsed().as_millis() as u64;
         let fuel_remaining = store.get_fuel().unwrap_or(0);
         let fuel_used = initial_fuel.saturating_sub(fuel_remaining);
+        let peak_memory_bytes = store.data().limiter.peak_bytes as u64;
+        let sensitive_reads = store.data().sensitive_reads.clone();
 
         let result = match call_res {
             Ok(Ok(val)) => {
@@ -320,6 +337,7 @@ impl Runtime {
                     kind: EventKind::Finished {
                         fuel_used,
                         elapsed_ms,
+                        peak_memory_bytes,
                     },
                 });
                 Ok(val)
@@ -332,6 +350,7 @@ impl Runtime {
                     kind: EventKind::Finished {
                         fuel_used,
                         elapsed_ms,
+                        peak_memory_bytes,
                     },
                 });
                 Err(RunError::Guest(guest_err))
@@ -350,7 +369,11 @@ impl Runtime {
             }
         };
 
-        RunOutcome { run_id, result }
+        RunOutcome {
+            run_id,
+            result,
+            sensitive_reads,
+        }
     }
 }
 

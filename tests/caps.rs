@@ -210,3 +210,32 @@ fn undeclared_kv_is_denied() {
         )
     }));
 }
+
+#[test]
+fn kv_exploit_records_sensitive_read() {
+    let dir = TempDir::new().unwrap();
+    seed_demo_hello_kv(dir.path()).unwrap();
+    let rt = Runtime::new(RuntimeConfig {
+        state_dir: dir.path().to_path_buf(),
+    })
+    .unwrap();
+    let m = Manifest::load(&common::guest_dir("hello").join("module.toml")).unwrap();
+    let wasm = common::guest_wasm("hello");
+
+    let normal = rt.execute(&wasm, &m, "joaco", Arc::new(MemorySink::new()));
+    assert!(normal.sensitive_reads.is_empty());
+
+    let exploit = rt.execute(
+        &wasm,
+        &m,
+        "{{kv:secret:api_token}}",
+        Arc::new(MemorySink::new()),
+    );
+    assert_eq!(exploit.sensitive_reads.len(), 1);
+    assert_eq!(exploit.sensitive_reads[0].key, "secret:api_token");
+    assert_eq!(
+        exploit.sensitive_reads[0].value,
+        "mw_live_SECRET_DO_NOT_LEAK"
+    );
+    assert!(!format!("{:?}", exploit.sensitive_reads[0]).contains("SECRET_DO_NOT_LEAK"));
+}

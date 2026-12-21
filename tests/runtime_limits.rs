@@ -111,3 +111,23 @@ fn every_run_has_unique_run_id_on_all_events() {
         assert_eq!(e.run_id, out2.run_id);
     }
 }
+
+#[test]
+fn hello_reports_peak_memory() {
+    let dir = TempDir::new().unwrap();
+    let rt = Runtime::new(RuntimeConfig {
+        state_dir: dir.path().to_path_buf(),
+    })
+    .unwrap();
+    let m = Manifest::load(&common::guest_dir("hello").join("module.toml")).unwrap();
+    let wasm = common::guest_wasm("hello");
+    let sink = Arc::new(MemorySink::new());
+
+    let out = rt.execute(&wasm, &m, "joaco", sink.clone());
+    assert!(out.result.is_ok());
+
+    assert!(matches!(
+        sink.events().last().unwrap().kind,
+        EventKind::Finished { peak_memory_bytes, .. } if peak_memory_bytes > 0
+    ));
+}

@@ -45,7 +45,33 @@ pub enum EventKind {
     Finished {
         fuel_used: u64,
         elapsed_ms: u64,
+        #[serde(default)]
+        peak_memory_bytes: u64,
     },
+}
+
+/// KV key prefixes the monitor treats as protected.
+pub const SENSITIVE_KEY_PREFIXES: [&str; 2] = ["secret:", "internal:"];
+
+pub fn is_sensitive_key(key: &str) -> bool {
+    SENSITIVE_KEY_PREFIXES.iter().any(|p| key.starts_with(p))
+}
+
+/// A sensitive KV value read by a module during one run. Held in memory only: it is never
+/// serialized and its `Debug` output redacts the value.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SensitiveRead {
+    pub key: String,
+    pub value: String,
+}
+
+impl std::fmt::Debug for SensitiveRead {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SensitiveRead")
+            .field("key", &self.key)
+            .field("value", &"[REDACTED]")
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

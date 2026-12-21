@@ -27,6 +27,8 @@ trigger: always_on
 - **Monitor (`src/monitor.rs`):**
   - `denied-call` (High) quarantines rogue modules immediately and detaches quarantined guards.
   - `sensitive-kv` (High) alerts without quarantining a `handler` so live remediation can proceed without downtime.
+  - `taint-sink` (High) flags capability targets whose KV prefix or net host is shaped by the request input; `disclosure` (High) flags responses that contain a sensitive KV value read during the run or control characters. Both map like `sensitive-kv` (handler: postmortem, guard: quarantine); `disclosure` only requests a postmortem when no other rule in the same run already did, and it never blocks the in-flight response.
+  - `memory-anomaly` (Medium, alert-only) flags peak linear memory or fuel above 4x the module's 5-run baseline (with floors). Rule names are descriptive only (no `R<n>` prefixes); see `docs/monitor-rules.md`.
 
 ## 3. Rust API Design (Go / Dove Canon Patterns)
 

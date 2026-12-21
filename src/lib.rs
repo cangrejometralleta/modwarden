@@ -1,5 +1,6 @@
 pub mod admission;
 pub mod app;
+pub mod detectors;
 pub mod events;
 pub mod faults;
 pub mod handler;

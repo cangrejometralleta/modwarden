@@ -115,6 +115,10 @@ async fn serves_hello_and_exposes_vulnerability_before_guard() {
 
     let alerts = read_alerts(state_dir.path()).unwrap();
     assert!(alerts.iter().any(|a| a.rule == "sensitive-kv"));
+    let leaks: Vec<_> = alerts.iter().filter(|a| a.rule == "disclosure").collect();
+    assert_eq!(leaks.len(), 1, "only the exploit request leaks");
+    assert!(leaks[0].detail.contains("secret:api_token"));
+    assert!(!leaks[0].detail.contains("SECRET_DO_NOT_LEAK"));
 }
 
 #[tokio::test]

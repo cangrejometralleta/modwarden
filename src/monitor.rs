@@ -1,5 +1,9 @@
 use crate::admission::store::AdmissionStore;
-use crate::events::{CallDecision, Cap, Event, EventKind};
+use crate::detectors::{
+    exceeds_baseline, find_leaked_keys, find_tainted_targets, has_control_bytes, normalize_target,
+    FUEL_FLOOR, MEMORY_FLOOR_BYTES,
+};
+use crate::events::{is_sensitive_key, CallDecision, Cap, Event, EventKind, SensitiveRead};
 use crate::llm::JsonChatModel;
 use crate::manifest::ModuleRole;
 use crate::ollama::OllamaClient;
@@ -11,7 +15,6 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use url::Url;
 use uuid::Uuid;
 
 pub const DEFAULT_BASELINE_RUNS: usize = 5;
@@ -21,6 +24,9 @@ pub const RULE_DENIED_CALL: &str = "denied-call";
 pub const RULE_TRAPS: &str = "traps";
 pub const RULE_NOVEL_TARGET: &str = "novel-target";
 pub const RULE_SENSITIVE_KV: &str = "sensitive-kv";
+pub const RULE_MEMORY_ANOMALY: &str = "memory-anomaly";
+pub const RULE_TAINT_SINK: &str = "taint-sink";
+pub const RULE_DISCLOSURE: &str = "disclosure";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -56,6 +62,22 @@ struct BaselineState {
     runs_seen: usize,
     pairs: BTreeSet<(Cap, String)>,
     recent_traps: Vec<bool>,
+    #[serde(default)]
+    max_peak_memory: u64,
+    #[serde(default)]
+    max_fuel: u64,
+}
+
+/// Everything the monitor learns from one run. `output` and `sensitive_reads` are optional
+/// context for response-side rules; callers without them pass `None` and an empty slice.
+pub struct RunObservation<'a> {
+    pub module: &'a str,
+    pub role: ModuleRole,
+    pub wasm_sha256: &'a str,
+    pub trigger_input: Option<&'a str>,
+    pub events: &'a [Event],
+    pub output: Option<&'a str>,
+    pub sensitive_reads: &'a [SensitiveRead],
 }
 
 pub type RemediationCallback = Arc<dyn Fn(&Alert, &[Event]) + Send + Sync>;
@@ -92,6 +114,27 @@ impl Monitor {
         trigger_input: Option<&str>,
         events: &[Event],
     ) -> Vec<Alert> {
+        self.observe(&RunObservation {
+            module,
+            role,
+            wasm_sha256,
+            trigger_input,
+            events,
+            output: None,
+            sensitive_reads: &[],
+        })
+    }
+
+    pub fn observe(&self, obs: &RunObservation<'_>) -> Vec<Alert> {
+        let RunObservation {
+            module,
+            role,
+            wasm_sha256,
+            trigger_input,
+            events,
+            output,
+            sensitive_reads,
+        } = *obs;
         let _guard = self.lock.lock().unwrap();
         let mut baseline = self.load_baseline(wasm_sha256);
         let run_id = events
@@ -104,6 +147,8 @@ impl Monitor {
         let mut denied_targets = Vec::new();
         let mut sensitive_kv_targets = Vec::new();
         let mut run_pairs = Vec::new();
+        let mut raw_calls = Vec::new();
+        let mut finished: Option<(u64, u64)> = None;
 
         for ev in events {
             match &ev.kind {
@@ -116,18 +161,25 @@ impl Monitor {
                         denied_targets.push(format!("{cap:?}:{target}"));
                     }
                     if matches!(cap, Cap::KvGet | Cap::KvSet)
-                        && (target.starts_with("secret:") || target.starts_with("internal:"))
+                        && is_sensitive_key(target)
                     {
                         sensitive_kv_targets.push(target.clone());
                     }
                     if matches!(cap, Cap::Net | Cap::KvGet | Cap::KvSet) {
                         run_pairs.push((*cap, normalize_target(*cap, target)));
+                        raw_calls.push((*cap, target.clone()));
                     }
                 }
                 EventKind::Trap { .. } => {
                     had_trap = true;
                 }
-                EventKind::Finished { .. } => {}
+                EventKind::Finished {
+                    fuel_used,
+                    peak_memory_bytes,
+                    ..
+                } => {
+                    finished = Some((*fuel_used, *peak_memory_bytes));
+                }
             }
         }
 
@@ -148,12 +200,7 @@ impl Monitor {
         }
 
         if !sensitive_kv_targets.is_empty() {
-            let action = if role == ModuleRole::Handler {
-                ActionRequired::PostmortemRemediation
-            } else {
-                let _ = self.store.quarantine(wasm_sha256, RULE_SENSITIVE_KV);
-                ActionRequired::Quarantine
-            };
+            let action = self.decide_action(role, wasm_sha256, RULE_SENSITIVE_KV);
             alerts.push(Alert {
                 id: Uuid::new_v4(),
                 ts: Utc::now(),
@@ -170,6 +217,53 @@ impl Monitor {
                 action_required: action,
             });
         }
+
+        let tainted = match trigger_input {
+            Some(input) => find_tainted_targets(input, &raw_calls, &baseline.pairs),
+            None => Vec::new(),
+        };
+        if !tainted.is_empty() {
+            let action = self.decide_action(role, wasm_sha256, RULE_TAINT_SINK);
+            let listed: Vec<String> = tainted.iter().map(|(c, t)| format!("{c:?}:{t}")).collect();
+            alerts.push(Alert {
+                id: Uuid::new_v4(),
+                ts: Utc::now(),
+                run_id,
+                module: module.to_string(),
+                wasm_sha256: wasm_sha256.to_string(),
+                severity: Severity::High,
+                rule: RULE_TAINT_SINK.to_string(),
+                detail: format!("request input shapes capability target(s): {}", listed.join(", ")),
+                trigger_input: trigger_input.map(str::to_string),
+                action_required: action,
+            });
+        }
+        if let Some(detail) = output.and_then(|out| describe_disclosure(out, trigger_input, sensitive_reads)) {
+            let requested = alerts
+                .iter()
+                .any(|a| a.action_required == ActionRequired::PostmortemRemediation);
+            let action = if role == ModuleRole::Handler && requested {
+                ActionRequired::None
+            } else {
+                self.decide_action(role, wasm_sha256, RULE_DISCLOSURE)
+            };
+            alerts.push(Alert {
+                id: Uuid::new_v4(),
+                ts: Utc::now(),
+                run_id,
+                module: module.to_string(),
+                wasm_sha256: wasm_sha256.to_string(),
+                severity: Severity::High,
+                rule: RULE_DISCLOSURE.to_string(),
+                detail,
+                trigger_input: trigger_input.map(str::to_string),
+                action_required: action,
+            });
+        }
+        let tainted_pairs: BTreeSet<(Cap, String)> = tainted
+            .iter()
+            .map(|(cap, target)| (*cap, normalize_target(*cap, target)))
+            .collect();
 
         baseline.recent_traps.push(had_trap);
         if baseline.recent_traps.len() > 10 {
@@ -194,7 +288,9 @@ impl Monitor {
 
         if baseline.runs_seen < self.baseline_runs {
             for pair in run_pairs {
-                baseline.pairs.insert(pair);
+                if !tainted_pairs.contains(&pair) {
+                    baseline.pairs.insert(pair);
+                }
             }
         } else {
             let mut novel = Vec::new();
@@ -219,6 +315,26 @@ impl Monitor {
             }
         }
 
+        if let Some((fuel, peak)) = finished {
+            if baseline.runs_seen < self.baseline_runs {
+                baseline.max_fuel = baseline.max_fuel.max(fuel);
+                baseline.max_peak_memory = baseline.max_peak_memory.max(peak);
+            } else if let Some(detail) = describe_resource_spike(&baseline, fuel, peak) {
+                alerts.push(Alert {
+                    id: Uuid::new_v4(),
+                    ts: Utc::now(),
+                    run_id,
+                    module: module.to_string(),
+                    wasm_sha256: wasm_sha256.to_string(),
+                    severity: Severity::Medium,
+                    rule: RULE_MEMORY_ANOMALY.to_string(),
+                    detail,
+                    trigger_input: trigger_input.map(str::to_string),
+                    action_required: ActionRequired::None,
+                });
+            }
+        }
+
         baseline.runs_seen += 1;
         let _ = self.save_baseline(wasm_sha256, &baseline);
         let _ = self.append_alerts(&alerts);
@@ -231,7 +347,17 @@ impl Monitor {
                 }
             }
         }
+
         alerts
+    }
+
+    /// Handlers stay online and request a postmortem; guards are quarantined.
+    fn decide_action(&self, role: ModuleRole, wasm_sha256: &str, rule: &str) -> ActionRequired {
+        if role == ModuleRole::Handler {
+            return ActionRequired::PostmortemRemediation;
+        }
+        let _ = self.store.quarantine(wasm_sha256, rule);
+        ActionRequired::Quarantine
     }
 
     fn baseline_path(&self, wasm_sha256: &str) -> PathBuf {
@@ -274,18 +400,38 @@ impl Monitor {
     }
 }
 
-fn normalize_target(cap: Cap, target: &str) -> String {
-    if cap == Cap::Net {
-        if let Ok(u) = Url::parse(target) {
-            if let Some(host) = u.host_str() {
-                return match u.port() {
-                    Some(p) => format!("{host}:{p}"),
-                    None => host.to_string(),
-                };
-            }
-        }
+/// Describes what leaked into the response (key names only, never values), or `None` if clean.
+fn describe_disclosure(
+    output: &str,
+    trigger_input: Option<&str>,
+    reads: &[SensitiveRead],
+) -> Option<String> {
+    let mut parts = Vec::new();
+    let keys = find_leaked_keys(output, reads);
+    if !keys.is_empty() {
+        parts.push(format!("response contains the value of sensitive key(s): {}", keys.join(", ")));
     }
-    target.to_string()
+    // Control characters the client sent and the module merely echoed are not a memory dump.
+    let echoed = trigger_input.is_some_and(has_control_bytes);
+    if has_control_bytes(output) && !echoed {
+        parts.push("response contains control characters".to_string());
+    }
+    (!parts.is_empty()).then(|| parts.join("; "))
+}
+
+/// Names which resource exceeded its baseline, or `None` when the run is within bounds.
+fn describe_resource_spike(baseline: &BaselineState, fuel: u64, peak: u64) -> Option<String> {
+    let mut parts = Vec::new();
+    if exceeds_baseline(peak, baseline.max_peak_memory, MEMORY_FLOOR_BYTES) {
+        parts.push(format!(
+            "peak memory {peak} B vs baseline max {} B",
+            baseline.max_peak_memory
+        ));
+    }
+    if exceeds_baseline(fuel, baseline.max_fuel, FUEL_FLOOR) {
+        parts.push(format!("fuel {fuel} vs baseline max {}", baseline.max_fuel));
+    }
+    (!parts.is_empty()).then(|| parts.join("; "))
 }
 
 pub fn read_alerts(state_dir: &Path) -> io::Result<Vec<Alert>> {

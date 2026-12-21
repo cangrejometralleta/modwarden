@@ -8,7 +8,9 @@ use modwarden::events::{JsonlSink, MemorySink};
 use modwarden::hash::sha256_hex;
 use modwarden::llm::build_chat_model;
 use modwarden::manifest::Manifest;
-use modwarden::monitor::{read_alerts, write_triage, LlmTriage, Monitor, DEFAULT_BASELINE_RUNS};
+use modwarden::monitor::{
+    read_alerts, write_triage, LlmTriage, Monitor, RunObservation, DEFAULT_BASELINE_RUNS,
+};
 use modwarden::postmortem::{
     run_postmortem, LlmPostmortem, MaliciousPostmortem, PostmortemSynthesizer, SpecGuardPostmortem,
 };
@@ -344,8 +346,15 @@ fn run_cli(cli: Cli) -> anyhow::Result<ExitCode> {
                     let sha = sha256_hex(&wasm);
                     let store = AdmissionStore::open(&cli.state)?;
                     let mon = Monitor::new(&cli.state, store, DEFAULT_BASELINE_RUNS);
-                    let alerts =
-                        mon.observe_run(&manifest.name, manifest.role, &sha, Some(&input), &events);
+                    let alerts = mon.observe(&RunObservation {
+                        module: &manifest.name,
+                        role: manifest.role,
+                        wasm_sha256: &sha,
+                        trigger_input: Some(&input),
+                        events: &events,
+                        output: out.result.as_ref().ok().map(String::as_str),
+                        sensitive_reads: &out.sensitive_reads,
+                    });
                     if !no_triage && !alerts.is_empty() {
                         let settings = load_llm_settings(
                             Path::new("."),

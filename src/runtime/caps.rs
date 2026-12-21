@@ -1,4 +1,4 @@
-use crate::events::{CallDecision, Cap};
+use crate::events::{is_sensitive_key, CallDecision, Cap, SensitiveRead};
 use crate::runtime::{modwarden, HostState};
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -84,7 +84,14 @@ impl modwarden::host::kv::Host for HostState {
 
         let _guard = kv_mutex().lock().unwrap();
         let path = kv_file_path(&self.state_dir, &namespace);
-        read_kv_map(&path).ok().and_then(|m| m.get(&key).cloned())
+        let value = read_kv_map(&path).ok().and_then(|m| m.get(&key).cloned());
+        if let (true, Some(v)) = (is_sensitive_key(&key), &value) {
+            self.sensitive_reads.push(SensitiveRead {
+                key,
+                value: v.clone(),
+            });
+        }
+        value
     }
 
     fn set(&mut self, key: String, value: String) -> Result<(), String> {

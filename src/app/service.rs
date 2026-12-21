@@ -4,7 +4,7 @@ use crate::faults::{
     refuse_forbidden_module, refuse_invalid_input, report_unexpected_fault, Fault,
 };
 use crate::manifest::ModuleRole;
-use crate::monitor::Monitor;
+use crate::monitor::{Monitor, RunObservation};
 use crate::runtime::{PreparedModule, RunError, RunOutcome, Runtime};
 use std::path::Path;
 use std::sync::{Arc, RwLock};
@@ -187,13 +187,15 @@ impl PipelineService {
         for ev in &events {
             self.sink.emit(ev.clone());
         }
-        self.monitor.observe_run(
-            &module.manifest.name,
-            module.manifest.role,
-            &module.wasm_sha256,
-            Some(trigger_input),
-            &events,
-        );
+        self.monitor.observe(&RunObservation {
+            module: &module.manifest.name,
+            role: module.manifest.role,
+            wasm_sha256: &module.wasm_sha256,
+            trigger_input: Some(trigger_input),
+            events: &events,
+            output: outcome.result.as_ref().ok().map(String::as_str),
+            sensitive_reads: &outcome.sensitive_reads,
+        });
         outcome
     }
 }
