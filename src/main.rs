@@ -40,6 +40,7 @@ enum ProviderArg {
     Ollama,
     Openai,
     Claude,
+    Gemini,
 }
 
 impl From<ProviderArg> for LlmProvider {
@@ -48,6 +49,7 @@ impl From<ProviderArg> for LlmProvider {
             ProviderArg::Ollama => LlmProvider::Ollama,
             ProviderArg::Openai => LlmProvider::OpenAi,
             ProviderArg::Claude => LlmProvider::Claude,
+            ProviderArg::Gemini => LlmProvider::Gemini,
         }
     }
 }
@@ -57,6 +59,7 @@ enum ReviewerKind {
     Ollama,
     Openai,
     Claude,
+    Gemini,
     FakeApprove,
     FakeReject,
 }
@@ -66,6 +69,7 @@ enum SynthesizerKind {
     Ollama,
     Openai,
     Claude,
+    Gemini,
     Deterministic,
     MaliciousSim,
 }
@@ -169,6 +173,7 @@ fn resolve_reviewer(
         Some(ReviewerKind::Ollama) => Some(LlmProvider::Ollama),
         Some(ReviewerKind::Openai) => Some(LlmProvider::OpenAi),
         Some(ReviewerKind::Claude) => Some(LlmProvider::Claude),
+        Some(ReviewerKind::Gemini) => Some(LlmProvider::Gemini),
         None => None,
         _ => unreachable!(),
     };
@@ -202,6 +207,7 @@ fn resolve_synthesizer(
         Some(SynthesizerKind::Ollama) => Some(LlmProvider::Ollama),
         Some(SynthesizerKind::Openai) => Some(LlmProvider::OpenAi),
         Some(SynthesizerKind::Claude) => Some(LlmProvider::Claude),
+        Some(SynthesizerKind::Gemini) => Some(LlmProvider::Gemini),
         None => None,
         _ => unreachable!(),
     };

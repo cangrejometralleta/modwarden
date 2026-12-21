@@ -11,12 +11,16 @@ pub const DEFAULT_OPENAI_MODEL: &str = "gpt-4o-mini";
 pub const DEFAULT_CLAUDE_URL: &str = "https://api.anthropic.com/v1";
 pub const DEFAULT_CLAUDE_MODEL: &str = "claude-sonnet-4-5";
 
+pub const DEFAULT_GEMINI_URL: &str = "https://generativelanguage.googleapis.com/v1beta";
+pub const DEFAULT_GEMINI_MODEL: &str = "gemini-2.5-flash";
+
 /// Supported real LLM providers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LlmProvider {
     Ollama,
     OpenAi,
     Claude,
+    Gemini,
 }
 
 impl LlmProvider {
@@ -25,7 +29,10 @@ impl LlmProvider {
             "ollama" => Ok(Self::Ollama),
             "openai" => Ok(Self::OpenAi),
             "claude" | "anthropic" => Ok(Self::Claude),
-            other => anyhow::bail!("unknown LLM provider '{other}' (expected ollama, openai, or claude)"),
+            "gemini" | "google" => Ok(Self::Gemini),
+            other => anyhow::bail!(
+                "unknown LLM provider '{other}' (expected ollama, openai, claude, or gemini)"
+            ),
         }
     }
 }
@@ -82,21 +89,28 @@ pub fn resolve_llm_settings(
         },
     };
 
-    let (default_model, default_url, url_var, key_var) = match provider {
-        LlmProvider::Ollama => (DEFAULT_OLLAMA_MODEL, DEFAULT_OLLAMA_URL, "OLLAMA_URL", None),
-        LlmProvider::OpenAi => (
-            DEFAULT_OPENAI_MODEL,
-            DEFAULT_OPENAI_URL,
-            "OPENAI_BASE_URL",
-            Some("OPENAI_API_KEY"),
-        ),
-        LlmProvider::Claude => (
-            DEFAULT_CLAUDE_MODEL,
-            DEFAULT_CLAUDE_URL,
-            "ANTHROPIC_BASE_URL",
-            Some("ANTHROPIC_API_KEY"),
-        ),
-    };
+    let (default_model, default_url, url_var, key_vars): (&str, &str, &str, &[&str]) =
+        match provider {
+            LlmProvider::Ollama => (DEFAULT_OLLAMA_MODEL, DEFAULT_OLLAMA_URL, "OLLAMA_URL", &[]),
+            LlmProvider::OpenAi => (
+                DEFAULT_OPENAI_MODEL,
+                DEFAULT_OPENAI_URL,
+                "OPENAI_BASE_URL",
+                &["OPENAI_API_KEY"],
+            ),
+            LlmProvider::Claude => (
+                DEFAULT_CLAUDE_MODEL,
+                DEFAULT_CLAUDE_URL,
+                "ANTHROPIC_BASE_URL",
+                &["ANTHROPIC_API_KEY"],
+            ),
+            LlmProvider::Gemini => (
+                DEFAULT_GEMINI_MODEL,
+                DEFAULT_GEMINI_URL,
+                "GEMINI_BASE_URL",
+                &["GEMINI_API_KEY", "GOOGLE_API_KEY"],
+            ),
+        };
 
     let model = clean_opt(cli.model.clone())
         .or_else(|| lookup_var("MODWARDEN_MODEL", process_env, dotenv))
@@ -106,8 +120,11 @@ pub fn resolve_llm_settings(
         .or_else(|| lookup_var(url_var, process_env, dotenv))
         .unwrap_or_else(|| default_url.to_string());
 
-    let api_key = clean_opt(cli.api_key.clone())
-        .or_else(|| key_var.and_then(|k| lookup_var(k, process_env, dotenv)));
+    let api_key = clean_opt(cli.api_key.clone()).or_else(|| {
+        key_vars
+            .iter()
+            .find_map(|k| lookup_var(k, process_env, dotenv))
+    });
 
     Ok(LlmSettings {
         provider,

@@ -8,7 +8,7 @@ use modwarden::admission::store::AdmissionStore;
 use modwarden::llm::build_chat_model;
 use modwarden::settings::{
     parse_dotenv_str, resolve_llm_settings, LlmOverrides, LlmProvider, DEFAULT_CLAUDE_MODEL,
-    DEFAULT_OLLAMA_MODEL, DEFAULT_OPENAI_MODEL,
+    DEFAULT_GEMINI_MODEL, DEFAULT_OLLAMA_MODEL, DEFAULT_OPENAI_MODEL,
 };
 use serde_json::json;
 use std::collections::HashMap;
@@ -105,6 +105,63 @@ fn openai_and_claude_require_api_tokens() {
     )
     .unwrap();
     assert!(build_chat_model(&claude_no_key).is_err());
+
+    let gemini_no_key = resolve_llm_settings(
+        &LlmOverrides {
+            provider: Some(LlmProvider::Gemini),
+            ..Default::default()
+        },
+        &empty,
+        &empty,
+    )
+    .unwrap();
+    assert_eq!(gemini_no_key.model, DEFAULT_GEMINI_MODEL);
+    assert!(build_chat_model(&gemini_no_key).is_err());
+}
+
+#[test]
+fn gemini_reviewer_sends_x_goog_api_key_and_parses_structured_verdict() {
+    let server = MockServer::start();
+    let mock = server.mock(|when, then| {
+        when.method(POST)
+            .path("/models/gemini-2.5-flash:generateContent")
+            .header("x-goog-api-key", "test-gemini-token")
+            .body_contains("responseJsonSchema");
+        then.status(200).json_body(json!({
+            "candidates": [
+                {
+                    "content": {
+                        "parts": [
+                            { "text": "{\"verdict\":\"approve\",\"risks\":[]}" }
+                        ]
+                    }
+                }
+            ]
+        }));
+    });
+
+    let state = TempDir::new().unwrap();
+    let mod_tmp = TempDir::new().unwrap();
+    let hello = stage_guest("hello", &mod_tmp);
+    let store = AdmissionStore::open(state.path()).unwrap();
+
+    let mut proc_env = HashMap::new();
+    proc_env.insert("GOOGLE_API_KEY".to_string(), "test-gemini-token".to_string());
+    let settings = resolve_llm_settings(
+        &LlmOverrides {
+            provider: Some(LlmProvider::Gemini),
+            api_url: Some(server.base_url()),
+            ..Default::default()
+        },
+        &proc_env,
+        &HashMap::new(),
+    )
+    .unwrap();
+    let reviewer = LlmReviewer(build_chat_model(&settings).unwrap());
+
+    let decision = admit(&hello, &reviewer, &store, false).unwrap();
+    mock.assert_hits(1);
+    assert!(matches!(decision, AdmissionDecision::Admit { .. }));
 }
 
 #[test]
@@ -259,6 +316,35 @@ fn cli_admit_accepts_openai_flag_and_claude_env_token() {
             "claude",
             "--api-url",
             &claude_server.base_url(),
+        ])
+        .assert()
+        .success();
+
+    // 3. Gemini via GEMINI_API_KEY env var
+    let gemini_server = MockServer::start();
+    gemini_server.mock(|when, then| {
+        when.method(POST)
+            .path("/models/gemini-2.5-flash:generateContent")
+            .header("x-goog-api-key", "gemini-env-key");
+        then.status(200).json_body(json!({
+            "candidates": [{
+                "content": { "parts": [{ "text": "{\"verdict\":\"approve\",\"risks\":[]}" }] }
+            }]
+        }));
+    });
+
+    Command::cargo_bin("modwarden")
+        .unwrap()
+        .env("GEMINI_API_KEY", "gemini-env-key")
+        .args([
+            "--state",
+            state.path().to_str().unwrap(),
+            "admit",
+            hello.to_str().unwrap(),
+            "--reviewer",
+            "gemini",
+            "--api-url",
+            &gemini_server.base_url(),
         ])
         .assert()
         .success();

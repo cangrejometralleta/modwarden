@@ -22,6 +22,7 @@ See [`docs/hello-spec.md`](docs/hello-spec.md), [`docs/design.md`](docs/design.m
   - **Local Ollama** (default): `ollama pull qwen2.5-coder:7b` (`OLLAMA_URL`)
   - **OpenAI**: `OPENAI_API_KEY` or `--reviewer openai --synthesizer openai --api-key <token>`
   - **Claude (Anthropic)**: `ANTHROPIC_API_KEY` or `--reviewer claude --synthesizer claude --api-key <token>`
+  - **Gemini (Google)**: `GEMINI_API_KEY` (or `GOOGLE_API_KEY`) or `--reviewer gemini --synthesizer gemini --api-key <token>`
 
 Precedence runs strictly one way: **CLI flag (`--api-key`, `--reviewer`, `--synthesizer`, `--model`, `--api-url`) → exported env var → `.env` → default**.
 
