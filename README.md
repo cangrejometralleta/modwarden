@@ -6,7 +6,7 @@ Prototype of a live WebAssembly platform that runs an intentionally vulnerable s
 
 - **Vulnerable Hello World Spec ([`docs/hello-spec.md`](docs/hello-spec.md))**: `POST /hello` greets users from a public `profile:<name>` KV store, but `guests/hello` ships with a `{{kv:<key>}}` injection flaw that can leak `secret:*` keys.
 - **Execution & Live Pipeline**: `wasmtime` Component Model (`wasm32-wasip2`) with deny-by-default capabilities (`net`, `kv`, `log`), fuel, memory limits, and epoch timeouts. The HTTP server executes an atomic `[guards...] -> hello` Wasm chain (`Arc<PipelineSnapshot>`) so newly admitted guards hot-attach without dropping a single in-flight request.
-- **Deterministic Monitor**: audits every host call. Rogue capability violations (`R1-denied`) quarantine offending modules, while spec violations on the primary handler (`R4-sensitive-kv`) keep the service online and trigger the postmortem agent.
+- **Deterministic Monitor & Event-Driven Remediation**: audits every host call. Rogue capability violations (`R1-denied`) quarantine offending modules, while spec violations on the primary handler (`R4-sensitive-kv`) keep the service online and emit a non-blocking `PostmortemRemediation` event. A background worker coalesces incident bursts by `(rule, pipeline_version)` — so 1,000 concurrent exploits trigger **exactly one** LLM synthesis, never per-request LLM calls — then compiles, admits, and hot-attaches the new Wasm guard automatically.
 - **Admission & Guard Policy**: static `wasmparser` import verification (hard barrier: `role = "guard"` modules can never request `net` or `kv`) plus a local LLM reviewer (Ollama) that can only tighten restrictions.
 
 The two questions it answers:
@@ -28,7 +28,7 @@ Precedence runs strictly one way: **CLI flag (`--api-key`, `--reviewer`, `--synt
 
 ## Quick Start & Demos
 
-Run the full test suite (49 integration tests across runtime limits, host capabilities, static admission, Ollama review, monitor rules, live HTTP pipeline, postmortem, and CLI):
+Run the full test suite (60 integration tests across runtime limits, host capabilities, static admission, LLM providers, monitor rules, live HTTP pipeline, event-driven auto-remediation, postmortem, and CLI):
 
 ```bash
 cargo test --all
@@ -62,3 +62,7 @@ Run the **red-team defense demo** (a tricked reviewer admits `guests/exfil`, yet
 - AgentGuardian (2026): policies learned from traces during a staging phase.
 - SelfEvolve (2026): runtime code generation with promotion from a sandbox.
 - *Bypassing AI Control Protocols via Agent-as-a-Proxy Attacks* (2026): why the guardian should not be the enforcement boundary.
+
+## License
+
+Released under the [MIT License](LICENSE).

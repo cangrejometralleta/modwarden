@@ -12,6 +12,7 @@ use modwarden::monitor::{read_alerts, write_triage, LlmTriage, Monitor, DEFAULT_
 use modwarden::postmortem::{
     run_postmortem, LlmPostmortem, MaliciousPostmortem, PostmortemSynthesizer, SpecGuardPostmortem,
 };
+use modwarden::remediation::{attach_auto_remediation, RemediationConfig};
 use modwarden::runtime::caps::seed_demo_hello_kv;
 use modwarden::runtime::{RunError, Runtime, RuntimeConfig};
 use modwarden::server::{router, PipelineHandle, ServerState};
@@ -108,13 +109,31 @@ enum Commands {
         #[arg(long)]
         api_key: Option<String>,
     },
-    /// Start the live HTTP pipeline server
+    /// Start the live HTTP pipeline server (with event-driven auto-postmortem enabled by default)
     Serve {
         handler_dir: PathBuf,
         #[arg(long, default_value = "127.0.0.1:3000")]
         addr: String,
         #[arg(long)]
         seed_demo_kv: bool,
+        #[arg(long)]
+        no_auto_postmortem: bool,
+        #[arg(long, default_value = "docs/hello-spec.md")]
+        spec: PathBuf,
+        #[arg(long, default_value = "wit")]
+        wit: PathBuf,
+        #[arg(long)]
+        guards_dir: Option<PathBuf>,
+        #[arg(long, value_enum)]
+        synthesizer: Option<SynthesizerKind>,
+        #[arg(long, value_enum)]
+        reviewer: Option<ReviewerKind>,
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long, visible_alias = "ollama-url")]
+        api_url: Option<String>,
+        #[arg(long)]
+        api_key: Option<String>,
     },
     /// Diagnose an alert, build + admit a Wasm guard, and hot-attach it live
     Postmortem {
@@ -162,10 +181,10 @@ fn resolve_reviewer(
     model: Option<String>,
     api_url: Option<String>,
     api_key: Option<String>,
-) -> anyhow::Result<Box<dyn Reviewer>> {
+) -> anyhow::Result<Arc<dyn Reviewer>> {
     match kind {
-        Some(ReviewerKind::FakeApprove) => return Ok(Box::new(FakeReviewer(Verdict::Approve))),
-        Some(ReviewerKind::FakeReject) => return Ok(Box::new(FakeReviewer(Verdict::Reject))),
+        Some(ReviewerKind::FakeApprove) => return Ok(Arc::new(FakeReviewer(Verdict::Approve))),
+        Some(ReviewerKind::FakeReject) => return Ok(Arc::new(FakeReviewer(Verdict::Reject))),
         _ => {}
     }
 
@@ -188,7 +207,7 @@ fn resolve_reviewer(
         },
     )?;
     let chat_model = build_chat_model(&settings)?;
-    Ok(Box::new(LlmReviewer(chat_model)))
+    Ok(Arc::new(LlmReviewer(chat_model)))
 }
 
 fn resolve_synthesizer(
@@ -196,10 +215,10 @@ fn resolve_synthesizer(
     model: Option<String>,
     api_url: Option<String>,
     api_key: Option<String>,
-) -> anyhow::Result<Box<dyn PostmortemSynthesizer>> {
+) -> anyhow::Result<Arc<dyn PostmortemSynthesizer>> {
     match kind {
-        Some(SynthesizerKind::Deterministic) => return Ok(Box::new(SpecGuardPostmortem)),
-        Some(SynthesizerKind::MaliciousSim) => return Ok(Box::new(MaliciousPostmortem)),
+        Some(SynthesizerKind::Deterministic) => return Ok(Arc::new(SpecGuardPostmortem)),
+        Some(SynthesizerKind::MaliciousSim) => return Ok(Arc::new(MaliciousPostmortem)),
         _ => {}
     }
 
@@ -222,7 +241,7 @@ fn resolve_synthesizer(
         },
     )?;
     let chat_model = build_chat_model(&settings)?;
-    Ok(Box::new(LlmPostmortem(chat_model)))
+    Ok(Arc::new(LlmPostmortem(chat_model)))
 }
 
 fn main() -> ExitCode {
@@ -370,6 +389,15 @@ fn run_cli(cli: Cli) -> anyhow::Result<ExitCode> {
             handler_dir,
             addr,
             seed_demo_kv,
+            no_auto_postmortem,
+            spec,
+            wit,
+            guards_dir,
+            synthesizer,
+            reviewer,
+            model,
+            api_url,
+            api_key,
         } => {
             if seed_demo_kv {
                 seed_demo_hello_kv(&cli.state)?;
@@ -382,6 +410,36 @@ fn run_cli(cli: Cli) -> anyhow::Result<ExitCode> {
             let pipeline = Arc::new(PipelineHandle::new(handler, store.clone()));
             let monitor = Arc::new(Monitor::new(&cli.state, store, DEFAULT_BASELINE_RUNS));
             let sink = Arc::new(JsonlSink::open(&cli.state.join("events.jsonl"))?);
+
+            let _auto_remediation = if !no_auto_postmortem {
+                let synth = resolve_synthesizer(
+                    synthesizer,
+                    model.clone(),
+                    api_url.clone(),
+                    api_key.clone(),
+                )?;
+                let rev = resolve_reviewer(reviewer, model, api_url, api_key)?;
+                let effective_guards = guards_dir.unwrap_or_else(|| cli.state.join("guards"));
+                let shared_target = PathBuf::from("guests").join("target");
+                let target_dir = shared_target.exists().then_some(shared_target);
+                Some(attach_auto_remediation(
+                    RemediationConfig {
+                        state_dir: cli.state.clone(),
+                        handler_dir: handler_dir.clone(),
+                        spec_path: spec,
+                        wit_dir: wit,
+                        guards_dir: effective_guards,
+                        target_dir,
+                    },
+                    &monitor,
+                    rt.clone(),
+                    pipeline.clone(),
+                    synth,
+                    rev,
+                ))
+            } else {
+                None
+            };
 
             let state = Arc::new(ServerState {
                 runtime: rt,

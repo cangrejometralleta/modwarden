@@ -1,0 +1,266 @@
+mod common;
+
+use modwarden::admission::admit;
+use modwarden::admission::review::{FakeReviewer, Verdict};
+use modwarden::admission::store::AdmissionStore;
+use modwarden::events::MemorySink;
+use modwarden::monitor::{Monitor, DEFAULT_BASELINE_RUNS};
+use modwarden::postmortem::{
+    MaliciousPostmortem, PostmortemArtifact, PostmortemContext, PostmortemSynthesizer,
+    SpecGuardPostmortem,
+};
+use modwarden::remediation::{attach_auto_remediation, RemediationConfig, RemediationController};
+use modwarden::runtime::caps::seed_demo_hello_kv;
+use modwarden::runtime::{Runtime, RuntimeConfig};
+use modwarden::server::{router, PipelineHandle, ServerState};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+use tempfile::TempDir;
+
+struct CountingSynthesizer<S> {
+    inner: S,
+    calls: AtomicUsize,
+}
+
+impl<S: PostmortemSynthesizer> CountingSynthesizer<S> {
+    fn new(inner: S) -> Self {
+        Self {
+            inner,
+            calls: AtomicUsize::new(0),
+        }
+    }
+
+    fn call_count(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+}
+
+impl<S: PostmortemSynthesizer> PostmortemSynthesizer for CountingSynthesizer<S> {
+    fn synthesize(&self, ctx: &PostmortemContext) -> anyhow::Result<PostmortemArtifact> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.inner.synthesize(ctx)
+    }
+}
+
+fn stage_hello(dest: &TempDir) -> PathBuf {
+    let dir = dest.path().join("hello");
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(dir.join("module.wasm"), common::guest_wasm("hello")).unwrap();
+    std::fs::copy(
+        common::guest_dir("hello").join("module.toml"),
+        dir.join("module.toml"),
+    )
+    .unwrap();
+    std::fs::copy(
+        common::guest_dir("hello").join("src").join("lib.rs"),
+        dir.join("src").join("lib.rs"),
+    )
+    .unwrap();
+    dir
+}
+
+async fn start_auto_server(
+    state_dir: &TempDir,
+    guards_dir: &TempDir,
+    handler_dir: &PathBuf,
+    synthesizer: Arc<dyn PostmortemSynthesizer>,
+) -> (String, RemediationController) {
+    let rt = Arc::new(
+        Runtime::new(RuntimeConfig {
+            state_dir: state_dir.path().to_path_buf(),
+        })
+        .unwrap(),
+    );
+    let store = AdmissionStore::open(state_dir.path()).unwrap();
+    let handler = rt.load_admitted(handler_dir).unwrap();
+    let pipeline = Arc::new(PipelineHandle::new(handler, store.clone()));
+    let monitor = Arc::new(Monitor::new(
+        state_dir.path(),
+        store,
+        DEFAULT_BASELINE_RUNS,
+    ));
+
+    let root = common::repo_root();
+    let controller = attach_auto_remediation(
+        RemediationConfig {
+            state_dir: state_dir.path().to_path_buf(),
+            handler_dir: handler_dir.clone(),
+            spec_path: root.join("docs").join("hello-spec.md"),
+            wit_dir: root.join("wit"),
+            guards_dir: guards_dir.path().to_path_buf(),
+            target_dir: Some(root.join("guests").join("target")),
+        },
+        &monitor,
+        rt.clone(),
+        pipeline.clone(),
+        synthesizer,
+        Arc::new(FakeReviewer(Verdict::Approve)),
+    );
+
+    let state = Arc::new(ServerState {
+        runtime: rt,
+        pipeline,
+        monitor,
+        sink: Arc::new(MemorySink::new()),
+    });
+    let app = router(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    (format!("http://{addr}"), controller)
+}
+
+#[tokio::test]
+async fn exploit_storm_coalesces_to_single_postmortem_and_auto_patches_zero_downtime() {
+    let state_dir = TempDir::new().unwrap();
+    let mod_tmp = TempDir::new().unwrap();
+    let guards_tmp = TempDir::new().unwrap();
+    seed_demo_hello_kv(state_dir.path()).unwrap();
+
+    let hello_dir = stage_hello(&mod_tmp);
+    let store = AdmissionStore::open(state_dir.path()).unwrap();
+    admit(&hello_dir, &FakeReviewer(Verdict::Approve), &store, false).unwrap();
+
+    let counting_synth = Arc::new(CountingSynthesizer::new(SpecGuardPostmortem));
+    let (base_url, _controller) =
+        start_auto_server(&state_dir, &guards_tmp, &hello_dir, counting_synth.clone()).await;
+
+    // 1. Start continuous valid background load
+    let stop = Arc::new(AtomicBool::new(false));
+    let ok_count = Arc::new(AtomicUsize::new(0));
+    let err_count = Arc::new(AtomicUsize::new(0));
+    let mut load_workers = Vec::new();
+    for _ in 0..3 {
+        let stop_c = stop.clone();
+        let ok_c = ok_count.clone();
+        let err_c = err_count.clone();
+        let url = format!("{base_url}/hello");
+        load_workers.push(tokio::task::spawn_blocking(move || {
+            let agent = ureq::AgentBuilder::new()
+                .timeout(Duration::from_secs(5))
+                .build();
+            while !stop_c.load(Ordering::Relaxed) {
+                match agent
+                    .post(&url)
+                    .set("Content-Type", "application/json")
+                    .send_string(r#"{"name":"joaco"}"#)
+                {
+                    Ok(r) if r.status() == 200 => {
+                        ok_c.fetch_add(1, Ordering::Relaxed);
+                    }
+                    _ => {
+                        err_c.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }));
+    }
+
+    // 2. Fire 20 concurrent exploit requests — zero manual CLI/admin calls!
+    let mut exploit_tasks = Vec::new();
+    for _ in 0..20 {
+        let url = format!("{base_url}/hello");
+        exploit_tasks.push(tokio::task::spawn_blocking(move || {
+            let _ = ureq::post(&url)
+                .set("Content-Type", "application/json")
+                .send_string(r#"{"name":"{{kv:secret:api_token}}"}"#);
+        }));
+    }
+    for t in exploit_tasks {
+        t.await.unwrap();
+    }
+
+    // 3. Wait until background event worker attaches the guard (pipeline_version == 2)
+    let mut patched = false;
+    for _ in 0..60 {
+        let health: serde_json::Value = tokio::task::spawn_blocking({
+            let url = format!("{base_url}/health");
+            move || {
+                serde_json::from_str(&ureq::get(&url).call().unwrap().into_string().unwrap())
+                    .unwrap()
+            }
+        })
+        .await
+        .unwrap();
+        if health["pipeline_version"] == 2 {
+            patched = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    assert!(patched, "expected auto-remediation to advance pipeline_version to 2");
+
+    // 4. Fire 5 more exploit requests AFTER patch -> all blocked with 400, still only 1 synthesis!
+    for _ in 0..5 {
+        let err = tokio::task::spawn_blocking({
+            let url = format!("{base_url}/hello");
+            move || {
+                ureq::post(&url)
+                    .set("Content-Type", "application/json")
+                    .send_string(r#"{"name":"{{kv:secret:api_token}}"}"#)
+                    .unwrap_err()
+            }
+        })
+        .await
+        .unwrap();
+        assert!(matches!(err, ureq::Error::Status(400, _)));
+    }
+
+    assert_eq!(
+        counting_synth.call_count(),
+        1,
+        "20 concurrent exploits must coalesce to exactly 1 postmortem synthesis"
+    );
+
+    stop.store(true, Ordering::Relaxed);
+    for w in load_workers {
+        w.await.unwrap();
+    }
+    assert!(ok_count.load(Ordering::Relaxed) >= 6);
+    assert_eq!(err_count.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn rejected_auto_postmortem_does_not_loop_per_request() {
+    let state_dir = TempDir::new().unwrap();
+    let mod_tmp = TempDir::new().unwrap();
+    let guards_tmp = TempDir::new().unwrap();
+    seed_demo_hello_kv(state_dir.path()).unwrap();
+
+    let hello_dir = stage_hello(&mod_tmp);
+    let store = AdmissionStore::open(state_dir.path()).unwrap();
+    admit(&hello_dir, &FakeReviewer(Verdict::Approve), &store, false).unwrap();
+
+    let counting_malicious = Arc::new(CountingSynthesizer::new(MaliciousPostmortem));
+    let (base_url, controller) = start_auto_server(
+        &state_dir,
+        &guards_tmp,
+        &hello_dir,
+        counting_malicious.clone(),
+    )
+    .await;
+
+    for _ in 0..10 {
+        let url = format!("{base_url}/hello");
+        tokio::task::spawn_blocking(move || {
+            let _ = ureq::post(&url)
+                .set("Content-Type", "application/json")
+                .send_string(r#"{"name":"{{kv:secret:api_token}}"}"#);
+        })
+        .await
+        .unwrap();
+    }
+
+    drop(controller);
+    assert_eq!(
+        counting_malicious.call_count(),
+        1,
+        "rejected postmortem for (rule, version) must not re-invoke LLM per request"
+    );
+}

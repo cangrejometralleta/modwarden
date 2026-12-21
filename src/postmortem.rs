@@ -38,7 +38,7 @@ pub struct PostmortemOutcome {
     pub pipeline_version: Option<u64>,
 }
 
-pub trait PostmortemSynthesizer {
+pub trait PostmortemSynthesizer: Send + Sync {
     fn synthesize(&self, ctx: &PostmortemContext) -> anyhow::Result<PostmortemArtifact>;
 }
 
@@ -247,6 +247,15 @@ pub fn select_target_alert(state_dir: &Path, alert_id: Option<uuid::Uuid>) -> an
         .context("no pending PostmortemRemediation alert found")
 }
 
+/// Absolute directory cargo builds a guard into. A relative `target_dir` resolves against the
+/// process working directory, so cargo (which runs inside `guard_dir`) and the copy step agree.
+pub fn resolve_target_dir(target_dir: Option<&Path>, guard_dir: &Path) -> std::io::Result<PathBuf> {
+    match target_dir {
+        Some(td) => std::path::absolute(td),
+        None => std::path::absolute(guard_dir.join("target")),
+    }
+}
+
 pub fn build_guard_crate(
     guards_work_dir: &Path,
     wit_dir: &Path,
@@ -284,12 +293,11 @@ pub fn build_guard_crate(
     std::fs::write(guard_dir.join("module.toml"), &artifact.guard_manifest_toml)?;
     std::fs::write(guard_dir.join("src").join("lib.rs"), &artifact.guard_lib_rs)?;
 
+    let effective_target = resolve_target_dir(target_dir, &guard_dir)?;
     let mut cmd = Command::new("cargo");
     cmd.args(["build", "--release", "--target", "wasm32-wasip2"])
-        .current_dir(&guard_dir);
-    if let Some(td) = target_dir {
-        cmd.env("CARGO_TARGET_DIR", td);
-    }
+        .current_dir(&guard_dir)
+        .env("CARGO_TARGET_DIR", &effective_target);
 
     let output = cmd.output().context("failed to run cargo build for guard")?;
     if !output.status.success() {
@@ -299,9 +307,6 @@ pub fn build_guard_crate(
         );
     }
 
-    let effective_target = target_dir
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| guard_dir.join("target"));
     let built_wasm = effective_target
         .join("wasm32-wasip2")
         .join("release")

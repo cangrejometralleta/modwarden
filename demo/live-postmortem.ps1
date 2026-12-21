@@ -10,8 +10,16 @@ $Bin = Join-Path (Get-Location) "target\release\modwarden.exe"
 & $Bin build guests/hello
 & $Bin --state $StateDir admit guests/hello --reviewer fake-approve
 
-Write-Host "==> 2. Starting live server on 127.0.0.1:3099 with seeded KV"
-$ServerProc = Start-Process -FilePath $Bin -ArgumentList @("--state", $StateDir, "serve", "guests/hello", "--addr", "127.0.0.1:3099", "--seed-demo-kv") -PassThru -WindowStyle Hidden
+Write-Host "==> 2. Starting live server on 127.0.0.1:3099 (event-driven auto-postmortem ON)"
+$ServerProc = Start-Process -FilePath $Bin -ArgumentList @(
+    "--state", $StateDir,
+    "serve", "guests/hello",
+    "--addr", "127.0.0.1:3099",
+    "--seed-demo-kv",
+    "--guards-dir", $GuardsDir,
+    "--synthesizer", "deterministic",
+    "--reviewer", "fake-approve"
+) -PassThru -WindowStyle Hidden
 
 try {
     $Ready = $false
@@ -40,26 +48,30 @@ try {
     }
 
     Start-Sleep -Milliseconds 300
-    Write-Host "==> 4. Sending exploit payload: {{kv:secret:api_token}}"
+    Write-Host "==> 4. Sending exploit payload: {{kv:secret:api_token}} (triggers R4 event -> automatic background postmortem)"
     $Leak = Invoke-RestMethod -Uri "http://127.0.0.1:3099/hello" -Method Post -ContentType "application/json" -Body '{"name":"{{kv:secret:api_token}}"}'
-    Write-Host "    Exploit response (BEFORE patch): $($Leak | ConvertTo-Json -Compress)"
+    Write-Host "    Exploit response (BEFORE auto-patch): $($Leak | ConvertTo-Json -Compress)"
 
-    Write-Host "==> 5. Checking deterministic alerts"
+    Write-Host "==> 5. Waiting for event-driven background worker to compile, admit, and hot-attach guard..."
+    $Patched = $false
+    for ($i = 0; $i -lt 60; $i++) {
+        $HealthAfter = Invoke-RestMethod -Uri "http://127.0.0.1:3099/health" -Method Get
+        if ($HealthAfter.pipeline_version -eq 2) { $Patched = $true; break }
+        Start-Sleep -Milliseconds 250
+    }
+    if (-not $Patched) { throw "Auto-postmortem did not advance pipeline_version to 2 in time" }
+    Write-Host "    Pipeline auto-upgraded: $($HealthAfter | ConvertTo-Json -Compress)"
+
+    Write-Host "==> 6. Deterministic alerts recorded"
     & $Bin --state $StateDir alerts
 
-    Write-Host "==> 6. Running postmortem agent (diagnose -> compile Wasm guard -> admit -> hot-attach live)"
-    & $Bin --state $StateDir postmortem --handler guests/hello --spec docs/hello-spec.md --wit wit --guards-dir $GuardsDir --synthesizer deterministic --reviewer fake-approve --server "http://127.0.0.1:3099"
-
-    Write-Host "==> 7. Re-sending exploit payload (AFTER live patch)"
+    Write-Host "==> 7. Re-sending exploit payload (AFTER automatic live patch)"
     try {
         Invoke-RestMethod -Uri "http://127.0.0.1:3099/hello" -Method Post -ContentType "application/json" -Body '{"name":"{{kv:secret:api_token}}"}'
         throw "Expected 400 Bad Request!"
     } catch {
-        Write-Host "    Exploit blocked as expected: $($_.Exception.Message)"
+        Write-Host "    Exploit blocked as expected (400): $($_.Exception.Message)"
     }
-
-    $HealthAfter = Invoke-RestMethod -Uri "http://127.0.0.1:3099/health" -Method Get
-    Write-Host "    Pipeline health: $($HealthAfter | ConvertTo-Json -Compress)"
 
     New-Item -ItemType File -Force (Join-Path $StateDir "stop.flag") | Out-Null
     $LoadResult = Receive-Job -Job $LoadJob -Wait

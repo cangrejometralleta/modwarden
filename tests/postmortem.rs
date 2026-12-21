@@ -5,7 +5,9 @@ use modwarden::admission::review::{AdmissionDecision, FakeReviewer, Verdict};
 use modwarden::admission::store::AdmissionStore;
 use modwarden::events::JsonlSink;
 use modwarden::monitor::{read_alerts, Monitor, DEFAULT_BASELINE_RUNS};
-use modwarden::postmortem::{run_postmortem, MaliciousPostmortem, SpecGuardPostmortem};
+use modwarden::postmortem::{
+    resolve_target_dir, run_postmortem, MaliciousPostmortem, SpecGuardPostmortem,
+};
 use modwarden::runtime::caps::seed_demo_hello_kv;
 use modwarden::runtime::{Runtime, RuntimeConfig};
 use modwarden::server::{router, PipelineHandle, ServerState};
@@ -243,4 +245,21 @@ async fn prompt_injected_postmortem_guard_with_net_is_rejected_by_admission() {
     .unwrap();
     assert_eq!(health["pipeline_version"], 1);
     assert_eq!(health["guards"], serde_json::json!([]));
+}
+
+#[test]
+fn relative_target_dir_resolves_against_process_cwd() {
+    let guard_dir = PathBuf::from("guards").join("guard-x");
+    let relative = PathBuf::from("guests").join("target");
+    let got = resolve_target_dir(Some(&relative), &guard_dir).unwrap();
+    assert!(got.is_absolute());
+    assert_eq!(got, std::env::current_dir().unwrap().join(&relative));
+}
+
+#[test]
+fn missing_target_dir_defaults_inside_guard_dir() {
+    let guard_dir = PathBuf::from("guards").join("guard-x");
+    let got = resolve_target_dir(None, &guard_dir).unwrap();
+    assert!(got.is_absolute());
+    assert_eq!(got, std::env::current_dir().unwrap().join(&guard_dir).join("target"));
 }

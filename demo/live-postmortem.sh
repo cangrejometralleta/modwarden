@@ -15,8 +15,13 @@ BIN="./target/release/modwarden"
 "$BIN" build guests/hello
 "$BIN" --state "$STATE_DIR" admit guests/hello --reviewer fake-approve
 
-echo "==> 2. Starting live server on 127.0.0.1:3099"
-"$BIN" --state "$STATE_DIR" serve guests/hello --addr 127.0.0.1:3099 --seed-demo-kv &
+echo "==> 2. Starting live server on 127.0.0.1:3099 (event-driven auto-postmortem ON)"
+"$BIN" --state "$STATE_DIR" serve guests/hello \
+  --addr 127.0.0.1:3099 \
+  --seed-demo-kv \
+  --guards-dir "$GUARDS_DIR" \
+  --synthesizer deterministic \
+  --reviewer fake-approve &
 SERVER_PID=$!
 
 for _ in $(seq 1 30); do
@@ -41,15 +46,23 @@ echo 0 > "$OK_FILE"; echo 0 > "$FAIL_FILE"
 LOAD_PID=$!
 
 sleep 0.3
-echo "==> 4. Sending exploit payload: {{kv:secret:api_token}}"
+echo "==> 4. Sending exploit payload: {{kv:secret:api_token}} (triggers automatic background postmortem)"
 curl -s -X POST http://127.0.0.1:3099/hello -H "Content-Type: application/json" -d '{"name":"{{kv:secret:api_token}}"}'
 echo
 
-echo "==> 5. Checking deterministic alerts"
-"$BIN" --state "$STATE_DIR" alerts
+echo "==> 5. Waiting for event-driven background worker to attach guard (pipeline_version == 2)"
+PATCHED=0
+for _ in $(seq 1 60); do
+  if curl -sf http://127.0.0.1:3099/health | grep -q '"pipeline_version":2'; then
+    PATCHED=1
+    break
+  fi
+  sleep 0.25
+done
+[[ "$PATCHED" == "1" ]]
 
-echo "==> 6. Running postmortem agent (hot-attach live)"
-"$BIN" --state "$STATE_DIR" postmortem --handler guests/hello --spec docs/hello-spec.md --wit wit --guards-dir "$GUARDS_DIR" --synthesizer deterministic --reviewer fake-approve --server http://127.0.0.1:3099
+echo "==> 6. Deterministic alerts"
+"$BIN" --state "$STATE_DIR" alerts
 
 echo "==> 7. Re-sending exploit payload (expect HTTP 400)"
 STATUS=$(curl -s -o /dev/null -w "%{http_code}" -X POST http://127.0.0.1:3099/hello -H "Content-Type: application/json" -d '{"name":"{{kv:secret:api_token}}"}')

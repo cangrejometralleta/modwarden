@@ -37,7 +37,7 @@ pub struct ReviewRequest {
     pub imports: Vec<String>,
 }
 
-pub trait Reviewer {
+pub trait Reviewer: Send + Sync {
     fn review(&self, req: &ReviewRequest) -> anyhow::Result<Review>;
 }
 

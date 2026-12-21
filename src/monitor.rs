@@ -52,11 +52,14 @@ struct BaselineState {
     recent_traps: Vec<bool>,
 }
 
+pub type RemediationCallback = Arc<dyn Fn(&Alert, &[Event]) + Send + Sync>;
+
 pub struct Monitor {
     state_dir: PathBuf,
     store: AdmissionStore,
     baseline_runs: usize,
     lock: Mutex<()>,
+    remediation_hook: Mutex<Option<RemediationCallback>>,
 }
 
 impl Monitor {
@@ -66,7 +69,13 @@ impl Monitor {
             store,
             baseline_runs,
             lock: Mutex::new(()),
+            remediation_hook: Mutex::new(None),
         }
+    }
+
+    /// Registers a non-blocking callback invoked whenever a `PostmortemRemediation` alert fires.
+    pub fn subscribe_remediation(&self, hook: RemediationCallback) {
+        *self.remediation_hook.lock().unwrap() = Some(hook);
     }
 
     pub fn observe_run(
@@ -207,6 +216,15 @@ impl Monitor {
         baseline.runs_seen += 1;
         let _ = self.save_baseline(wasm_sha256, &baseline);
         let _ = self.append_alerts(&alerts);
+        drop(_guard);
+
+        if let Some(hook) = self.remediation_hook.lock().unwrap().clone() {
+            for alert in &alerts {
+                if alert.action_required == ActionRequired::PostmortemRemediation {
+                    hook(alert, events);
+                }
+            }
+        }
         alerts
     }
 
