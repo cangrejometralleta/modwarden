@@ -1,0 +1,18 @@
+# Build outputs and runtime state
+target
+guests/target
+guests/*/module.wasm
+.modwarden
+.superpowers
+
+# Secrets: never copy into an image layer
+.env
+.env.*
+!.env.example
+
+# VCS and tooling
+.git
+.github
+.agents
+.vscode
+.idea
