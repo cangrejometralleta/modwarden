@@ -18,7 +18,12 @@ See [`docs/hello-spec.md`](docs/hello-spec.md), [`docs/design.md`](docs/design.m
 ## Requirements
 
 - Rust stable ≥ 1.82 and `rustup target add wasm32-wasip2`
-- Optional: [Ollama](https://ollama.com) with `ollama pull qwen2.5-coder:7b`
+- One LLM provider for live review & postmortem synthesis (configured via CLI flags, environment variables, or `.env` — see [`.env.example`](.env.example)):
+  - **Local Ollama** (default): `ollama pull qwen2.5-coder:7b` (`OLLAMA_URL`)
+  - **OpenAI**: `OPENAI_API_KEY` or `--reviewer openai --synthesizer openai --api-key <token>`
+  - **Claude (Anthropic)**: `ANTHROPIC_API_KEY` or `--reviewer claude --synthesizer claude --api-key <token>`
+
+Precedence runs strictly one way: **CLI flag (`--api-key`, `--reviewer`, `--synthesizer`, `--model`, `--api-url`) → exported env var → `.env` → default**.
 
 ## Quick Start & Demos
 

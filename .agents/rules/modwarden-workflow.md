@@ -12,7 +12,8 @@ trigger: always_on
 - **WIT contract:** All guest modules target `wit/modwarden.wit` (`modwarden:host@0.1.0`, world `module`) and compile to `wasm32-wasip2`.
 - **Manifest (`module.toml`):** Every module declares `name`, `version`, `role` (`"handler"` or `"guard"`), `capabilities` (`net`, `kv`, `log`), and `limits` (`fuel`, `memory_mib`, `timeout_ms`).
 - **Guard policy:** Modules with `role = "guard"` are statically forbidden from declaring or importing `net` or `kv` (`log` only). Never relax this check.
-- **Postmortem synthesis (`src/postmortem.rs`):** When `R4-sensitive-kv` fires on a `handler`, `modwarden` keeps the handler online and synthesizes a new `guard` crate (via `SpecGuardPostmortem` or `OllamaPostmortem`), compiles it to `wasm32-wasip2`, and passes it through full admission before attaching.
+- **Postmortem synthesis (`src/postmortem.rs`):** When `R4-sensitive-kv` fires on a `handler`, `modwarden` keeps the handler online and synthesizes a new `guard` crate via `LlmPostmortem` (`JsonChatModel` backed by `ollama`, `openai`, or `claude`; `SpecGuardPostmortem` is reserved for offline tests/CI), compiles it to `wasm32-wasip2`, and passes it through full admission before attaching.
+- **LLM providers & secrets (`src/llm/`, `src/settings.rs`, `.env.example`):** Precedence runs strictly `CLI (--api-key / --reviewer / --synthesizer / --model / --api-url) > exported env (OPENAI_API_KEY / ANTHROPIC_API_KEY / MODWARDEN_PROVIDER) > .env > default`. Never log or commit `.env` or raw API tokens (`Debug` masks tokens as `[REDACTED]`).
 
 ## 2. Admission, Live Loading & Zero Downtime
 
@@ -49,5 +50,5 @@ Before committing any change:
 ## 5. Git Versioning & Cleanliness
 
 - Commit each logical unit of work atomically on `main` with a clear message so any change can be reverted cleanly (`git revert <sha>`).
-- Never commit build artifacts or runtime state: `/target`, `/guests/target`, `/guests/*/module.wasm`, and `/.modwarden` are gitignored.
+- Never commit build artifacts, runtime state, or secrets: `/target`, `/guests/target`, `/guests/*/module.wasm`, `/.modwarden`, and `.env` are gitignored (`.env.example` is the committed contract).
 - Generated temporary guards used during tests or demos must live in temp directories or be cleaned up so `guests/` stays clean.

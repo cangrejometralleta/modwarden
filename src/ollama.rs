@@ -1,3 +1,4 @@
+use crate::llm::JsonChatModel;
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -71,5 +72,20 @@ impl OllamaClient {
             })?;
 
         Ok(parsed)
+    }
+}
+
+impl JsonChatModel for OllamaClient {
+    fn model_name(&self) -> &str {
+        &self.model
+    }
+
+    fn complete_json(
+        &self,
+        system: &str,
+        user: &str,
+        schema: serde_json::Value,
+    ) -> anyhow::Result<serde_json::Value> {
+        self.chat_json(system, user, schema)
     }
 }

@@ -2,3 +2,6 @@
 /guests/target
 /guests/*/module.wasm
 /.modwarden
+.env
+.env.*
+!.env.example

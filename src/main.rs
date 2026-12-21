@@ -1,28 +1,32 @@
 use clap::{Parser, Subcommand, ValueEnum};
 use modwarden::admission::admit;
 use modwarden::admission::review::{
-    AdmissionDecision, FakeReviewer, OllamaReviewer, Reviewer, Verdict,
+    AdmissionDecision, FakeReviewer, LlmReviewer, Reviewer, Verdict,
 };
 use modwarden::admission::store::AdmissionStore;
 use modwarden::events::{JsonlSink, MemorySink};
 use modwarden::hash::sha256_hex;
+use modwarden::llm::build_chat_model;
 use modwarden::manifest::Manifest;
-use modwarden::monitor::{read_alerts, write_triage, Monitor, OllamaTriage, DEFAULT_BASELINE_RUNS};
-use modwarden::ollama::{OllamaClient, DEFAULT_OLLAMA_MODEL, DEFAULT_OLLAMA_URL};
+use modwarden::monitor::{read_alerts, write_triage, LlmTriage, Monitor, DEFAULT_BASELINE_RUNS};
 use modwarden::postmortem::{
-    run_postmortem, MaliciousPostmortem, OllamaPostmortem, PostmortemSynthesizer,
-    SpecGuardPostmortem,
+    run_postmortem, LlmPostmortem, MaliciousPostmortem, PostmortemSynthesizer, SpecGuardPostmortem,
 };
 use modwarden::runtime::caps::seed_demo_hello_kv;
 use modwarden::runtime::{RunError, Runtime, RuntimeConfig};
 use modwarden::server::{router, PipelineHandle, ServerState};
+use modwarden::settings::{load_llm_settings, LlmOverrides, LlmProvider};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::sync::Arc;
 use uuid::Uuid;
 
 #[derive(Parser)]
-#[command(name = "modwarden", version, about = "Deterministic Wasm runtime & zero-downtime postmortem host")]
+#[command(
+    name = "modwarden",
+    version,
+    about = "Deterministic Wasm runtime & zero-downtime postmortem host"
+)]
 struct Cli {
     #[arg(long, global = true, default_value = ".modwarden")]
     state: PathBuf,
@@ -32,8 +36,27 @@ struct Cli {
 }
 
 #[derive(Clone, Copy, ValueEnum)]
+enum ProviderArg {
+    Ollama,
+    Openai,
+    Claude,
+}
+
+impl From<ProviderArg> for LlmProvider {
+    fn from(val: ProviderArg) -> Self {
+        match val {
+            ProviderArg::Ollama => LlmProvider::Ollama,
+            ProviderArg::Openai => LlmProvider::OpenAi,
+            ProviderArg::Claude => LlmProvider::Claude,
+        }
+    }
+}
+
+#[derive(Clone, Copy, ValueEnum)]
 enum ReviewerKind {
     Ollama,
+    Openai,
+    Claude,
     FakeApprove,
     FakeReject,
 }
@@ -41,6 +64,8 @@ enum ReviewerKind {
 #[derive(Clone, Copy, ValueEnum)]
 enum SynthesizerKind {
     Ollama,
+    Openai,
+    Claude,
     Deterministic,
     MaliciousSim,
 }
@@ -52,12 +77,14 @@ enum Commands {
     /// Run static inspection + LLM review and record admission
     Admit {
         dir: PathBuf,
-        #[arg(long, value_enum, default_value_t = ReviewerKind::Ollama)]
-        reviewer: ReviewerKind,
-        #[arg(long, default_value = DEFAULT_OLLAMA_MODEL)]
-        model: String,
-        #[arg(long, default_value = DEFAULT_OLLAMA_URL)]
-        ollama_url: String,
+        #[arg(long, value_enum)]
+        reviewer: Option<ReviewerKind>,
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long, visible_alias = "ollama-url")]
+        api_url: Option<String>,
+        #[arg(long)]
+        api_key: Option<String>,
         #[arg(long)]
         accept_flagged: bool,
     },
@@ -68,10 +95,14 @@ enum Commands {
         input: String,
         #[arg(long)]
         no_triage: bool,
-        #[arg(long, default_value = DEFAULT_OLLAMA_MODEL)]
-        model: String,
-        #[arg(long, default_value = DEFAULT_OLLAMA_URL)]
-        ollama_url: String,
+        #[arg(long, value_enum)]
+        provider: Option<ProviderArg>,
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long, visible_alias = "ollama-url")]
+        api_url: Option<String>,
+        #[arg(long)]
+        api_key: Option<String>,
     },
     /// Start the live HTTP pipeline server
     Serve {
@@ -93,14 +124,16 @@ enum Commands {
         wit: PathBuf,
         #[arg(long, default_value = "guests")]
         guards_dir: PathBuf,
-        #[arg(long, value_enum, default_value_t = SynthesizerKind::Deterministic)]
-        synthesizer: SynthesizerKind,
-        #[arg(long, value_enum, default_value_t = ReviewerKind::FakeApprove)]
-        reviewer: ReviewerKind,
-        #[arg(long, default_value = DEFAULT_OLLAMA_MODEL)]
-        model: String,
-        #[arg(long, default_value = DEFAULT_OLLAMA_URL)]
-        ollama_url: String,
+        #[arg(long, value_enum)]
+        synthesizer: Option<SynthesizerKind>,
+        #[arg(long, value_enum)]
+        reviewer: Option<ReviewerKind>,
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long, visible_alias = "ollama-url")]
+        api_url: Option<String>,
+        #[arg(long)]
+        api_key: Option<String>,
         #[arg(long)]
         server: Option<String>,
     },
@@ -120,12 +153,70 @@ enum Commands {
     },
 }
 
-fn build_reviewer(kind: ReviewerKind, url: &str, model: &str) -> Box<dyn Reviewer> {
+fn resolve_reviewer(
+    kind: Option<ReviewerKind>,
+    model: Option<String>,
+    api_url: Option<String>,
+    api_key: Option<String>,
+) -> anyhow::Result<Box<dyn Reviewer>> {
     match kind {
-        ReviewerKind::Ollama => Box::new(OllamaReviewer(OllamaClient::new(url, model))),
-        ReviewerKind::FakeApprove => Box::new(FakeReviewer(Verdict::Approve)),
-        ReviewerKind::FakeReject => Box::new(FakeReviewer(Verdict::Reject)),
+        Some(ReviewerKind::FakeApprove) => return Ok(Box::new(FakeReviewer(Verdict::Approve))),
+        Some(ReviewerKind::FakeReject) => return Ok(Box::new(FakeReviewer(Verdict::Reject))),
+        _ => {}
     }
+
+    let provider = match kind {
+        Some(ReviewerKind::Ollama) => Some(LlmProvider::Ollama),
+        Some(ReviewerKind::Openai) => Some(LlmProvider::OpenAi),
+        Some(ReviewerKind::Claude) => Some(LlmProvider::Claude),
+        None => None,
+        _ => unreachable!(),
+    };
+
+    let settings = load_llm_settings(
+        Path::new("."),
+        &LlmOverrides {
+            provider,
+            model,
+            api_key,
+            api_url,
+        },
+    )?;
+    let chat_model = build_chat_model(&settings)?;
+    Ok(Box::new(LlmReviewer(chat_model)))
+}
+
+fn resolve_synthesizer(
+    kind: Option<SynthesizerKind>,
+    model: Option<String>,
+    api_url: Option<String>,
+    api_key: Option<String>,
+) -> anyhow::Result<Box<dyn PostmortemSynthesizer>> {
+    match kind {
+        Some(SynthesizerKind::Deterministic) => return Ok(Box::new(SpecGuardPostmortem)),
+        Some(SynthesizerKind::MaliciousSim) => return Ok(Box::new(MaliciousPostmortem)),
+        _ => {}
+    }
+
+    let provider = match kind {
+        Some(SynthesizerKind::Ollama) => Some(LlmProvider::Ollama),
+        Some(SynthesizerKind::Openai) => Some(LlmProvider::OpenAi),
+        Some(SynthesizerKind::Claude) => Some(LlmProvider::Claude),
+        None => None,
+        _ => unreachable!(),
+    };
+
+    let settings = load_llm_settings(
+        Path::new("."),
+        &LlmOverrides {
+            provider,
+            model,
+            api_key,
+            api_url,
+        },
+    )?;
+    let chat_model = build_chat_model(&settings)?;
+    Ok(Box::new(LlmPostmortem(chat_model)))
 }
 
 fn main() -> ExitCode {
@@ -165,11 +256,12 @@ fn run_cli(cli: Cli) -> anyhow::Result<ExitCode> {
             dir,
             reviewer,
             model,
-            ollama_url,
+            api_url,
+            api_key,
             accept_flagged,
         } => {
             let store = AdmissionStore::open(&cli.state)?;
-            let rev = build_reviewer(reviewer, &ollama_url, &model);
+            let rev = resolve_reviewer(reviewer, model, api_url, api_key)?;
             let decision = admit(&dir, rev.as_ref(), &store, accept_flagged)?;
             match decision {
                 AdmissionDecision::Admit {
@@ -200,8 +292,10 @@ fn run_cli(cli: Cli) -> anyhow::Result<ExitCode> {
             dir,
             input,
             no_triage,
+            provider,
             model,
-            ollama_url,
+            api_url,
+            api_key,
         } => {
             let rt = Runtime::new(RuntimeConfig {
                 state_dir: cli.state.clone(),
@@ -227,10 +321,24 @@ fn run_cli(cli: Cli) -> anyhow::Result<ExitCode> {
                     let mon = Monitor::new(&cli.state, store, DEFAULT_BASELINE_RUNS);
                     let alerts =
                         mon.observe_run(&manifest.name, manifest.role, &sha, Some(&input), &events);
-                    if !no_triage {
-                        let triage = OllamaTriage(OllamaClient::new(&ollama_url, &model));
-                        for a in &alerts {
-                            write_triage(&cli.state, &triage, a, &events);
+                    if !no_triage && !alerts.is_empty() {
+                        let settings = load_llm_settings(
+                            Path::new("."),
+                            &LlmOverrides {
+                                provider: provider.map(Into::into),
+                                model,
+                                api_key,
+                                api_url,
+                            },
+                        )?;
+                        match build_chat_model(&settings) {
+                            Ok(chat_model) => {
+                                let triage = LlmTriage(chat_model);
+                                for a in &alerts {
+                                    write_triage(&cli.state, &triage, a, &events);
+                                }
+                            }
+                            Err(e) => eprintln!("triage skipped: {e}"),
                         }
                     }
                 }
@@ -296,17 +404,17 @@ fn run_cli(cli: Cli) -> anyhow::Result<ExitCode> {
             synthesizer,
             reviewer,
             model,
-            ollama_url,
+            api_url,
+            api_key,
             server,
         } => {
-            let synth: Box<dyn PostmortemSynthesizer> = match synthesizer {
-                SynthesizerKind::Ollama => {
-                    Box::new(OllamaPostmortem(OllamaClient::new(&ollama_url, &model)))
-                }
-                SynthesizerKind::Deterministic => Box::new(SpecGuardPostmortem),
-                SynthesizerKind::MaliciousSim => Box::new(MaliciousPostmortem),
-            };
-            let rev = build_reviewer(reviewer, &ollama_url, &model);
+            let synth = resolve_synthesizer(
+                synthesizer,
+                model.clone(),
+                api_url.clone(),
+                api_key.clone(),
+            )?;
+            let rev = resolve_reviewer(reviewer, model, api_url, api_key)?;
             let target_cache = guards_dir.join("target");
             let target_opt = if target_cache.exists() {
                 Some(target_cache.as_path())
@@ -363,7 +471,10 @@ fn run_cli(cli: Cli) -> anyhow::Result<ExitCode> {
             if alerts.is_empty() {
                 println!("no alerts");
             } else {
-                println!("{:<36}  {:<6}  {:<16}  {:<12}  DETAIL", "ID", "SEV", "RULE", "MODULE");
+                println!(
+                    "{:<36}  {:<6}  {:<16}  {:<12}  DETAIL",
+                    "ID", "SEV", "RULE", "MODULE"
+                );
                 for a in alerts {
                     println!(
                         "{:<36}  {:<6?}  {:<16}  {:<12}  {}",

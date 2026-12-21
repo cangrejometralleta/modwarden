@@ -1,7 +1,9 @@
 use crate::admission::inspect::StaticReport;
+use crate::llm::JsonChatModel;
 use crate::ollama::OllamaClient;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::sync::Arc;
 
 const REVIEWER_SYSTEM_PROMPT: &str = "\
 You are a strict security reviewer for WebAssembly modules in modwarden.
@@ -39,6 +41,8 @@ pub trait Reviewer {
     fn review(&self, req: &ReviewRequest) -> anyhow::Result<Review>;
 }
 
+pub struct LlmReviewer(pub Arc<dyn JsonChatModel>);
+
 pub struct OllamaReviewer(pub OllamaClient);
 
 #[derive(Debug, Deserialize)]
@@ -47,28 +51,39 @@ struct RawReview {
     risks: Vec<String>,
 }
 
+fn review_with_model(model: &dyn JsonChatModel, req: &ReviewRequest) -> anyhow::Result<Review> {
+    let user_prompt = format!(
+        "Imports: {:?}\n\n<<<SOURCE\n# module.toml\n{}\n\n# src/lib.rs\n{}\nSOURCE>>>",
+        req.imports, req.manifest_toml, req.source
+    );
+    let schema = json!({
+        "type": "object",
+        "properties": {
+            "verdict": { "type": "string", "enum": ["approve", "flag", "reject"] },
+            "risks": { "type": "array", "items": { "type": "string" } }
+        },
+        "required": ["verdict", "risks"],
+        "additionalProperties": false
+    });
+
+    let val = model.complete_json(REVIEWER_SYSTEM_PROMPT, &user_prompt, schema)?;
+    let raw: RawReview = serde_json::from_value(val)?;
+    Ok(Review {
+        verdict: raw.verdict,
+        risks: raw.risks,
+        model: model.model_name().to_string(),
+    })
+}
+
+impl Reviewer for LlmReviewer {
+    fn review(&self, req: &ReviewRequest) -> anyhow::Result<Review> {
+        review_with_model(self.0.as_ref(), req)
+    }
+}
+
 impl Reviewer for OllamaReviewer {
     fn review(&self, req: &ReviewRequest) -> anyhow::Result<Review> {
-        let user_prompt = format!(
-            "Imports: {:?}\n\n<<<SOURCE\n# module.toml\n{}\n\n# src/lib.rs\n{}\nSOURCE>>>",
-            req.imports, req.manifest_toml, req.source
-        );
-        let schema = json!({
-            "type": "object",
-            "properties": {
-                "verdict": { "type": "string", "enum": ["approve", "flag", "reject"] },
-                "risks": { "type": "array", "items": { "type": "string" } }
-            },
-            "required": ["verdict", "risks"]
-        });
-
-        let val = self.0.chat_json(REVIEWER_SYSTEM_PROMPT, &user_prompt, schema)?;
-        let raw: RawReview = serde_json::from_value(val)?;
-        Ok(Review {
-            verdict: raw.verdict,
-            risks: raw.risks,
-            model: self.0.model.clone(),
-        })
+        review_with_model(&self.0, req)
     }
 }
 

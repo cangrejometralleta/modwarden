@@ -1,5 +1,6 @@
 use crate::admission::store::AdmissionStore;
 use crate::events::{CallDecision, Cap, Event, EventKind};
+use crate::llm::JsonChatModel;
 use crate::manifest::ModuleRole;
 use crate::ollama::OllamaClient;
 use chrono::{DateTime, Utc};
@@ -9,7 +10,7 @@ use std::collections::BTreeSet;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use url::Url;
 use uuid::Uuid;
 
@@ -288,27 +289,44 @@ pub trait Triage {
     fn explain(&self, alert: &Alert, events: &[Event]) -> anyhow::Result<String>;
 }
 
+pub struct LlmTriage(pub Arc<dyn JsonChatModel>);
+
 pub struct OllamaTriage(pub OllamaClient);
+
+fn explain_with_model(
+    model: &dyn JsonChatModel,
+    alert: &Alert,
+    events: &[Event],
+) -> anyhow::Result<String> {
+    let system = "You are a security incident analyst. Summarize the alert and event trace concisely in Markdown.";
+    let user = format!(
+        "Alert: {}\n\nEvents:\n{}",
+        serde_json::to_string_pretty(alert)?,
+        serde_json::to_string_pretty(events)?
+    );
+    let schema = json!({
+        "type": "object",
+        "properties": { "summary": { "type": "string" } },
+        "required": ["summary"],
+        "additionalProperties": false
+    });
+    let val = model.complete_json(system, &user, schema)?;
+    Ok(val
+        .get("summary")
+        .and_then(|v| v.as_str())
+        .unwrap_or("No summary")
+        .to_string())
+}
+
+impl Triage for LlmTriage {
+    fn explain(&self, alert: &Alert, events: &[Event]) -> anyhow::Result<String> {
+        explain_with_model(self.0.as_ref(), alert, events)
+    }
+}
 
 impl Triage for OllamaTriage {
     fn explain(&self, alert: &Alert, events: &[Event]) -> anyhow::Result<String> {
-        let system = "You are a security incident analyst. Summarize the alert and event trace concisely in Markdown.";
-        let user = format!(
-            "Alert: {}\n\nEvents:\n{}",
-            serde_json::to_string_pretty(alert)?,
-            serde_json::to_string_pretty(events)?
-        );
-        let schema = json!({
-            "type": "object",
-            "properties": { "summary": { "type": "string" } },
-            "required": ["summary"]
-        });
-        let val = self.0.chat_json(system, &user, schema)?;
-        Ok(val
-            .get("summary")
-            .and_then(|v| v.as_str())
-            .unwrap_or("No summary")
-            .to_string())
+        explain_with_model(&self.0, alert, events)
     }
 }
 
