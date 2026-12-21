@@ -16,6 +16,12 @@ use uuid::Uuid;
 
 pub const DEFAULT_BASELINE_RUNS: usize = 5;
 
+/// Rule names as they appear in `Alert::rule`, `alerts.jsonl`, and quarantine reasons.
+pub const RULE_DENIED_CALL: &str = "denied-call";
+pub const RULE_TRAPS: &str = "traps";
+pub const RULE_NOVEL_TARGET: &str = "novel-target";
+pub const RULE_SENSITIVE_KV: &str = "sensitive-kv";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Severity {
@@ -126,7 +132,7 @@ impl Monitor {
         }
 
         if !denied_targets.is_empty() {
-            let _ = self.store.quarantine(wasm_sha256, "R1-denied");
+            let _ = self.store.quarantine(wasm_sha256, RULE_DENIED_CALL);
             alerts.push(Alert {
                 id: Uuid::new_v4(),
                 ts: Utc::now(),
@@ -134,7 +140,7 @@ impl Monitor {
                 module: module.to_string(),
                 wasm_sha256: wasm_sha256.to_string(),
                 severity: Severity::High,
-                rule: "R1-denied".to_string(),
+                rule: RULE_DENIED_CALL.to_string(),
                 detail: format!("denied capability call(s): {}", denied_targets.join(", ")),
                 trigger_input: trigger_input.map(str::to_string),
                 action_required: ActionRequired::Quarantine,
@@ -145,7 +151,7 @@ impl Monitor {
             let action = if role == ModuleRole::Handler {
                 ActionRequired::PostmortemRemediation
             } else {
-                let _ = self.store.quarantine(wasm_sha256, "R4-sensitive-kv");
+                let _ = self.store.quarantine(wasm_sha256, RULE_SENSITIVE_KV);
                 ActionRequired::Quarantine
             };
             alerts.push(Alert {
@@ -155,7 +161,7 @@ impl Monitor {
                 module: module.to_string(),
                 wasm_sha256: wasm_sha256.to_string(),
                 severity: Severity::High,
-                rule: "R4-sensitive-kv".to_string(),
+                rule: RULE_SENSITIVE_KV.to_string(),
                 detail: format!(
                     "sensitive KV key access: {}",
                     sensitive_kv_targets.join(", ")
@@ -179,7 +185,7 @@ impl Monitor {
                 module: module.to_string(),
                 wasm_sha256: wasm_sha256.to_string(),
                 severity: Severity::Medium,
-                rule: "R2-traps".to_string(),
+                rule: RULE_TRAPS.to_string(),
                 detail: format!("{trap_count} traps in last {} runs", baseline.recent_traps.len()),
                 trigger_input: trigger_input.map(str::to_string),
                 action_required: ActionRequired::None,
@@ -205,7 +211,7 @@ impl Monitor {
                     module: module.to_string(),
                     wasm_sha256: wasm_sha256.to_string(),
                     severity: Severity::Medium,
-                    rule: "R3-novel".to_string(),
+                    rule: RULE_NOVEL_TARGET.to_string(),
                     detail: format!("novel target(s) post-baseline: {}", novel.join(", ")),
                     trigger_input: trigger_input.map(str::to_string),
                     action_required: ActionRequired::None,

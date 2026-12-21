@@ -53,7 +53,7 @@ fn denied_call_quarantines() {
     );
     assert_eq!(alerts.len(), 1);
     assert_eq!(alerts[0].severity, Severity::High);
-    assert_eq!(alerts[0].rule, "R1-denied");
+    assert_eq!(alerts[0].rule, "denied-call");
     assert!(store.is_quarantined(sha));
 }
 
@@ -77,7 +77,7 @@ fn three_traps_in_ten_runs_alerts_medium() {
         } else {
             assert_eq!(alerts.len(), 1);
             assert_eq!(alerts[0].severity, Severity::Medium);
-            assert_eq!(alerts[0].rule, "R2-traps");
+            assert_eq!(alerts[0].rule, "traps");
         }
     }
     assert!(!store.is_quarantined(sha));
@@ -119,7 +119,7 @@ fn novel_target_after_baseline_alerts() {
         )],
     );
     assert_eq!(alerts.len(), 1);
-    assert_eq!(alerts[0].rule, "R3-novel");
+    assert_eq!(alerts[0].rule, "novel-target");
 }
 
 #[test]
@@ -143,7 +143,7 @@ fn sensitive_kv_alerts_high_without_quarantining_handler() {
     );
     assert_eq!(alerts.len(), 1);
     assert_eq!(alerts[0].severity, Severity::High);
-    assert_eq!(alerts[0].rule, "R4-sensitive-kv");
+    assert_eq!(alerts[0].rule, "sensitive-kv");
     assert_eq!(
         alerts[0].action_required,
         ActionRequired::PostmortemRemediation

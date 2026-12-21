@@ -48,7 +48,7 @@ try {
     }
 
     Start-Sleep -Milliseconds 300
-    Write-Host "==> 4. Sending exploit payload: {{kv:secret:api_token}} (triggers R4 event -> automatic background postmortem)"
+    Write-Host "==> 4. Sending exploit payload: {{kv:secret:api_token}} (triggers sensitive-kv event -> automatic background postmortem)"
     $Leak = Invoke-RestMethod -Uri "http://127.0.0.1:3099/hello" -Method Post -ContentType "application/json" -Body '{"name":"{{kv:secret:api_token}}"}'
     Write-Host "    Exploit response (BEFORE auto-patch): $($Leak | ConvertTo-Json -Compress)"
 

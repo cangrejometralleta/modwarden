@@ -120,7 +120,7 @@ fn run_rejects_quarantined() {
 
     let store = AdmissionStore::open(state.path()).unwrap();
     let sha = admit_bytes(&store, "hello", &wasm, &toml_bytes);
-    store.quarantine(&sha, "R1-denied").unwrap();
+    store.quarantine(&sha, "denied-call").unwrap();
 
     let rt = Runtime::new(RuntimeConfig {
         state_dir: state.path().to_path_buf(),

@@ -6,7 +6,7 @@ Prototype of a live WebAssembly platform that runs an intentionally vulnerable s
 
 - **Vulnerable Hello World Spec ([`docs/hello-spec.md`](docs/hello-spec.md))**: `POST /hello` greets users from a public `profile:<name>` KV store, but `guests/hello` ships with a `{{kv:<key>}}` injection flaw that can leak `secret:*` keys.
 - **Execution & Live Pipeline**: `wasmtime` Component Model (`wasm32-wasip2`) with deny-by-default capabilities (`net`, `kv`, `log`), fuel, memory limits, and epoch timeouts. The HTTP server executes an atomic `[guards...] -> hello` Wasm chain (`Arc<PipelineSnapshot>`) so newly admitted guards hot-attach without dropping a single in-flight request.
-- **Deterministic Monitor & Event-Driven Remediation**: audits every host call. Rogue capability violations (`R1-denied`) quarantine offending modules, while spec violations on the primary handler (`R4-sensitive-kv`) keep the service online and emit a non-blocking `PostmortemRemediation` event. A background worker coalesces incident bursts by `(rule, pipeline_version)` — so 1,000 concurrent exploits trigger **exactly one** LLM synthesis, never per-request LLM calls — then compiles, admits, and hot-attaches the new Wasm guard automatically.
+- **Deterministic Monitor & Event-Driven Remediation**: audits every host call. Rogue capability violations (`denied-call`) quarantine offending modules, while spec violations on the primary handler (`sensitive-kv`) keep the service online and emit a non-blocking `PostmortemRemediation` event. A background worker coalesces incident bursts by `(rule, pipeline_version)` — so 1,000 concurrent exploits trigger **exactly one** LLM synthesis, never per-request LLM calls — then compiles, admits, and hot-attaches the new Wasm guard automatically.
 - **Admission & Guard Policy**: static `wasmparser` import verification (hard barrier: `role = "guard"` modules can never request `net` or `kv`) plus a local LLM reviewer (Ollama) that can only tighten restrictions.
 
 The two questions it answers:
@@ -46,7 +46,7 @@ bash demo/live-postmortem.sh
 ```
 
 Observed output on Windows (`demo/live-postmortem.ps1`):
-- `POST /hello {"name":"{{kv:secret:api_token}}"}` initially leaks `Hello, mw_live_SECRET_DO_NOT_LEAK!` and raises `R4-sensitive-kv`.
+- `POST /hello {"name":"{{kv:secret:api_token}}"}` initially leaks `Hello, mw_live_SECRET_DO_NOT_LEAK!` and raises `sensitive-kv`.
 - `modwarden postmortem` synthesizes, compiles, admits, and hot-attaches `guard-96cfefa1` (`pipeline_version: 1 → 2`).
 - Re-sending the exploit returns `400 Bad Request` while **7,670** concurrent valid requests complete with **0 failures** (0% downtime).
 

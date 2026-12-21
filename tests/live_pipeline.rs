@@ -114,7 +114,7 @@ async fn serves_hello_and_exposes_vulnerability_before_guard() {
     assert_eq!(leak_resp["greeting"], "Hello, mw_live_SECRET_DO_NOT_LEAK!");
 
     let alerts = read_alerts(state_dir.path()).unwrap();
-    assert!(alerts.iter().any(|a| a.rule == "R4-sensitive-kv"));
+    assert!(alerts.iter().any(|a| a.rule == "sensitive-kv"));
 }
 
 #[tokio::test]

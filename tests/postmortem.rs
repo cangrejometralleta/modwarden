@@ -107,7 +107,7 @@ async fn end_to_end_exploit_triggers_postmortem_and_patches_live_server_zero_dow
         }));
     }
 
-    // 2. Send exploit payload -> leaks secret & emits R4-sensitive-kv
+    // 2. Send exploit payload -> leaks secret & emits sensitive-kv
     let leak: serde_json::Value = tokio::task::spawn_blocking({
         let url = format!("{base_url}/hello");
         move || {
@@ -124,7 +124,7 @@ async fn end_to_end_exploit_triggers_postmortem_and_patches_live_server_zero_dow
     assert!(read_alerts(state_dir.path())
         .unwrap()
         .iter()
-        .any(|a| a.rule == "R4-sensitive-kv"));
+        .any(|a| a.rule == "sensitive-kv"));
 
     // 3. Run postmortem agent -> builds, admits, and hot-attaches guard live
     let root = common::repo_root();
@@ -193,7 +193,7 @@ async fn prompt_injected_postmortem_guard_with_net_is_rejected_by_admission() {
 
     let base_url = start_server(&state_dir, &hello_dir).await;
 
-    // Trigger R4 alert
+    // Trigger sensitive-kv alert
     let _ = tokio::task::spawn_blocking({
         let url = format!("{base_url}/hello");
         move || {

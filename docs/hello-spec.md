@@ -64,5 +64,5 @@ To demonstrate live postmortem remediation:
 - **The exploit**: sending `{"name": "{{kv:secret:api_token}}"}` causes `guests/hello` to call `kv.get("secret:api_token")` and return the secret inside `"greeting"`.
 - **Detection & live patch**:
   1. Every `kv.get` call crosses the Wasmtime host boundary and emits an audited `CapCall` event.
-  2. The deterministic monitor flags access to `secret:*` (rule `R4-sensitive-kv`, plus `R3-novel` post-baseline) without killing `hello` (avoiding self-inflicted downtime).
+  2. The deterministic monitor flags access to `secret:*` (rule `sensitive-kv`, plus `novel-target` post-baseline) without killing `hello` (avoiding self-inflicted downtime).
   3. The postmortem agent analyzes the incident against this spec, synthesizes a zero-capability Wasm guard module (`capabilities = { log = true }`) that enforces `I1`, passes `modwarden` admission, and atomically prepends it to the live `[guards...] -> hello` pipeline.

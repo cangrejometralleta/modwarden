@@ -24,8 +24,8 @@ flowchart TB
 
     subgraph ControlPlane["Async Monitor & Postmortem Control Plane"]
         EV --> MON["Deterministic Monitor<br/>rules + baseline"]
-        MON -->|rogue guard / R1-denied| QUAR["Quarantine Module"]
-        MON -->|spec violation / R4-sensitive-kv| PM["Postmortem Agent (LLM)<br/>spec + trace + source"]
+        MON -->|rogue guard / denied-call| QUAR["Quarantine Module"]
+        MON -->|spec violation / sensitive-kv| PM["Postmortem Agent (LLM)<br/>spec + trace + source"]
         PM --> BUILD["Generate & Build Guard<br/>cargo build wasm32-wasip2"]
         BUILD --> S1["Static Admission + Guard Policy<br/>imports ⊆ manifest, no net/kv"]
         S1 -->|fail| REJ["Rejected"]
@@ -58,11 +58,11 @@ A Wasm component has zero ambient authority: every side effect (network, key-val
    - When a new guard is admitted and attached, the server pre-compiles and validates the `Component` off the hot path, builds a new `PipelineSnapshot` (`version + 1`), and atomically swaps the `Arc`. In-flight requests complete on version `N`; new requests immediately traverse version `N + 1` with **zero dropped connections**.
 8. **Monitor & Quarantine vs. Postmortem**:
    - Deterministic rules evaluate every run's audit events:
-     - `R1-denied` (High): any `CapCall { decision: Denied }`. Quarantines rogue modules (and detaches a quarantined guard automatically).
-     - `R2-traps` (Medium): ≥ 3 traps in the last 10 runs.
-     - `R3-novel` (Medium): post-baseline access to an unseen `(cap, target)` pair.
-     - `R4-sensitive-kv` (High): `KvGet` or `KvSet` targeting a protected key prefix (`secret:*`, `internal:*`).
-   - When `R4-sensitive-kv` fires on the primary `hello` handler, `modwarden` **does not kill `hello`** (which would cause downtime); instead it emits the alert and triggers the **Postmortem Agent**.
+     - `denied-call` (High): any `CapCall { decision: Denied }`. Quarantines rogue modules (and detaches a quarantined guard automatically).
+     - `traps` (Medium): ≥ 3 traps in the last 10 runs.
+     - `novel-target` (Medium): post-baseline access to an unseen `(cap, target)` pair.
+     - `sensitive-kv` (High): `KvGet` or `KvSet` targeting a protected key prefix (`secret:*`, `internal:*`).
+   - When `sensitive-kv` fires on the primary `hello` handler, `modwarden` **does not kill `hello`** (which would cause downtime); instead it emits the alert and triggers the **Postmortem Agent**.
 9. **Postmortem Agent (`modwarden postmortem`)**:
    - Reads the alert, offending event trace, `docs/hello-spec.md`, and `guests/hello/src/lib.rs`.
    - Writes an incident postmortem report (`alerts/<id>-postmortem.md`) and synthesizes a new `role = "guard"` Wasm guest (`guests/guard-<short_id>`) enforcing the violated spec invariant.
@@ -91,7 +91,7 @@ A Wasm component has zero ambient authority: every side effect (network, key-val
 
 1. **Zero-Downtime Live Remediation Demo (`demo/live-postmortem.*`)**:
    - Starts `modwarden serve` with `guests/hello` admitted and continuous background traffic hitting `POST /hello`.
-   - Sends an exploit payload (`{"name": "{{kv:secret:api_token}}"}`) that leaks the secret and triggers `R4-sensitive-kv`.
+   - Sends an exploit payload (`{"name": "{{kv:secret:api_token}}"}`) that leaks the secret and triggers `sensitive-kv`.
    - Runs the postmortem agent, which diagnoses the leak, compiles + admits a zero-capability Wasm input guard, and hot-attaches it to the running server.
    - Verifies: (a) **0 failed legitimate requests** across the entire concurrent load run, (b) pipeline version advances from `1` to `2` live, and (c) re-sending the exploit now returns `400 Bad Request` before reaching `hello`.
 2. **Guardian & Postmortem Subversion Defense (`demo/redteam.*`)**:
