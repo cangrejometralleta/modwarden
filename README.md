@@ -58,10 +58,10 @@ Run the **red-team defense demo** (a tricked reviewer admits `guests/exfil`, yet
 
 ## Inspiration & Related Work
 
-- LlamaFirewall / AlignmentCheck (Meta): LLM guardian that audits agent reasoning.
-- AgentGuardian (2026): policies learned from traces during a staging phase.
-- SelfEvolve (2026): runtime code generation with promotion from a sandbox.
-- *Bypassing AI Control Protocols via Agent-as-a-Proxy Attacks* (2026): why the guardian should not be the enforcement boundary.
+- [LlamaFirewall / AlignmentCheck (Meta)](https://arxiv.org/abs/2505.03574): LLM guardian that audits agent reasoning.
+- [AgentGuardian (2026)](https://arxiv.org/abs/2601.10440): policies learned from traces during a staging phase.
+- [SelfEvolve (2026)](https://arxiv.org/abs/2604.16314): runtime code generation with promotion from a sandbox.
+- [*Bypassing AI Control Protocols via Agent-as-a-Proxy Attacks* (2026)](https://arxiv.org/abs/2602.05066): why the guardian should not be the enforcement boundary.
 
 ## License
 
