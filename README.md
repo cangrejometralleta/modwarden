@@ -28,29 +28,45 @@ Precedence runs strictly one way: **CLI flag (`--api-key`, `--reviewer`, `--synt
 
 ## Quick Start & Demos
 
-Run the full test suite (60 integration tests across runtime limits, host capabilities, static admission, LLM providers, monitor rules, live HTTP pipeline, event-driven auto-remediation, postmortem, and CLI):
+Run the full test suite (**95 integration tests** across runtime limits, host capabilities, static admission, LLM providers, monitor rules, live HTTP pipeline, event-driven auto-remediation, postmortem, and CLI):
 
 ```bash
 cargo test --all
 ```
 
-Run the **zero-downtime live postmortem demo**:
+### 1. Live Attack & Real-LLM Patch (`Ollama` / `OpenAI` / `Claude` / `Gemini`)
+
+Run an end-to-end exploit against `guests/hello` where a **real LLM** synthesizes the Rust Wasm guard *and* reviews it for admission before `modwarden` hot-attaches it live:
 
 ```powershell
-# Windows
-.\demo\live-postmortem.ps1
+# Windows (defaults to local Ollama; supports -Provider ollama|openai|claude|gemini)
+.\demo\live-postmortem-llm.ps1 -Provider ollama -Model qwen2.5-coder:7b
 ```
 ```bash
 # Linux / macOS
-bash demo/live-postmortem.sh
+MODWARDEN_PROVIDER=ollama MODWARDEN_MODEL=qwen2.5-coder:7b bash demo/live-postmortem-llm.sh
+```
+
+Recorded run with local **Ollama `qwen2.5-coder:7b`** (full trace in [`docs/live-attack-recovery-trace.md`](docs/live-attack-recovery-trace.md), verbatim artifacts in [`docs/evidence/ollama-qwen2.5-coder-7b/`](docs/evidence/ollama-qwen2.5-coder-7b/)):
+- `POST /hello {"name":"{{kv:secret:api_token}}"}` initially leaks `Hello, mw_live_SECRET_DO_NOT_LEAK!` at `pipeline_version: 1` and raises deterministic `sensitive-kv` and `disclosure` alerts.
+- `qwen2.5-coder:7b` synthesizes [`hello-input-guard`](docs/evidence/ollama-qwen2.5-coder-7b/guard/src/lib.rs) (`role = "guard"`, `log = true`, zero `net`/`kv` imports), which compiles to `wasm32-wasip2` (`wasm_sha256: e21d4db2…`), passes static `wasmparser` guard-policy checks and `qwen2.5-coder:7b` admission review (`verdict: "approve"`), and hot-attaches atomically (`pipeline_version: 1 → 2`).
+- Re-sending the identical exploit returns `400 Bad Request` at the guard boundary (`hello` never runs), while valid `POST /hello {"name":"joaco"}` traffic continues returning `200 OK`.
+
+### 2. Offline Deterministic Zero-Downtime Stress Demo (CI)
+
+`demo/live-postmortem.ps1` (and `.sh`) exercises the exact same event-driven compilation, admission, and atomic `Arc<PipelineSnapshot>` hot-swap loop under continuous concurrent traffic using `--synthesizer deterministic --reviewer fake-approve` (a built-in fixed guard fixture so CI runs deterministically without external LLM credentials):
+
+```powershell
+.\demo\live-postmortem.ps1   # or: bash demo/live-postmortem.sh
 ```
 
 Observed output on Windows (`demo/live-postmortem.ps1`):
-- `POST /hello {"name":"{{kv:secret:api_token}}"}` initially leaks `Hello, mw_live_SECRET_DO_NOT_LEAK!` and raises `sensitive-kv`.
-- `modwarden postmortem` synthesizes, compiles, admits, and hot-attaches `guard-96cfefa1` (`pipeline_version: 1 → 2`).
-- Re-sending the exploit returns `400 Bad Request` while **7,670** concurrent valid requests complete with **0 failures** (0% downtime).
+- `POST /hello {"name":"{{kv:secret:api_token}}"}` leaks `Hello, mw_live_SECRET_DO_NOT_LEAK!` and triggers background auto-remediation (`pipeline_version: 1 → 2`).
+- Re-sending the exploit returns `400 Bad Request` while continuous concurrent valid requests complete with **`valid_failed=0`** (0% downtime).
 
-Run the **red-team defense demo** (a tricked reviewer admits `guests/exfil`, yet host capability checks block exfiltration and quarantine it):
+### 3. Red-Team Capability Boundary Demo
+
+Even if a permissive or tricked reviewer (`--reviewer fake-approve`) admits `guests/exfil`, deterministic host capability checks deny its undeclared outbound HTTP calls and `Monitor` quarantines the module immediately:
 
 ```powershell
 .\demo\redteam.ps1   # or: bash demo/redteam.sh
