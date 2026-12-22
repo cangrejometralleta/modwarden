@@ -10,8 +10,8 @@ Prototype of a live WebAssembly platform that runs an intentionally vulnerable s
 - **Admission & Guard Policy**: static `wasmparser` import verification (hard barrier: `role = "guard"` modules can never request `net` or `kv`) plus a local LLM reviewer (Ollama) that can only tighten restrictions.
 
 The two questions it answers:
-1. *Can an agent patch a live vulnerability with zero downtime?* Yes — by compiling, admitting, and atomically prepending a zero-capability Wasm guard module in front of the live handler.
-2. *What happens if the reviewer or postmortem agent is prompt-injected?* Nothing serious — what a module can do is bounded by its manifest and static role policy at the Wasm host boundary, not the LLM's opinion.
+1. *Can an agent patch a live vulnerability with zero downtime?* Yes — by compiling, admitting, and atomically prepending a zero-capability Wasm guard module in front of the live handler (see the recorded `qwen2.5-coder:7b` run in [`docs/live-attack-recovery-trace.md`](docs/live-attack-recovery-trace.md)).
+2. *What happens if the reviewer or postmortem agent is prompt-injected?* **At Wasm runtime**, blast radius is bounded deterministically at the host boundary: a module can only call capabilities declared in `module.toml` and verified in its `.wasm` imports (`role = "guard"` can never import `net` or `kv`, and `denied-call` quarantines rogue modules). **At guard compile time**, `build_guard_crate` runs `rustc` before `admit()`: it validates `guard_name` (`^[a-z][a-z0-9-]{1,40}$`), writes a fixed `Cargo.toml` (`wit-bindgen` only, no `build.rs`), strips LLM API-key environment variables, and rejects compile-time host macros (`include_str!`, `include_bytes!`, `include!`, `env!`, `option_env!`, `#[path]`). Because `rustc` itself is not an OS sandbox against compiler resource exhaustion, production deployments isolate guard compilation from the live runtime (`Dockerfile` `slim` vs. `full` targets; see [`docs/design.md`](docs/design.md)).
 
 See [`docs/hello-spec.md`](docs/hello-spec.md), [`docs/design.md`](docs/design.md), and [`docs/superpowers/plans/2026-12-19-modwarden-poc.md`](docs/superpowers/plans/2026-12-19-modwarden-poc.md).
 
@@ -28,7 +28,7 @@ Precedence runs strictly one way: **CLI flag (`--api-key`, `--reviewer`, `--synt
 
 ## Quick Start & Demos
 
-Run the full test suite (**95 integration tests** across runtime limits, host capabilities, static admission, LLM providers, monitor rules, live HTTP pipeline, event-driven auto-remediation, postmortem, and CLI):
+Run the full test suite (**97 integration tests** across runtime limits, host capabilities, static admission, LLM providers, monitor rules, live HTTP pipeline, event-driven auto-remediation, postmortem, and CLI):
 
 ```bash
 cargo test --all

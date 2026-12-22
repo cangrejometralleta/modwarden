@@ -67,10 +67,11 @@ A Wasm component has zero ambient authority: every side effect (network, key-val
      - `disclosure` (High): the response contains a sensitive KV value read during the run, or control characters.
      - Details for every rule: `docs/monitor-rules.md`.
    - When `sensitive-kv` fires on the primary `hello` handler, `modwarden` **does not kill `hello`** (which would cause downtime); instead it emits the alert and triggers the **Postmortem Agent**.
-9. **Postmortem Agent (`modwarden postmortem`)**:
+9. **Postmortem Agent (`modwarden postmortem` & `RemediationController`)**:
    - Reads the alert, offending event trace, `docs/hello-spec.md`, and `guests/hello/src/lib.rs`.
-   - Writes an incident postmortem report (`alerts/<id>-postmortem.md`) and synthesizes a new `role = "guard"` Wasm guest (`guests/guard-<short_id>`) enforcing the violated spec invariant.
-   - Compiles the guard to `wasm32-wasip2`, submits it through `modwarden` admission, and hot-attaches it to the running server via `POST /admin/pipeline/guards`.
+   - Writes an incident postmortem report (`alerts/<id>-postmortem.md`) and synthesizes a new `role = "guard"` Wasm guest enforcing the violated spec invariant.
+   - **Compile-time trust boundary (`build_guard_crate`)**: Because `cargo build` runs on LLM-proposed Rust source *before* `admit()`, `build_guard_crate` first validates `guard_name` against `^[a-z][a-z0-9-]{1,40}$` before touching disk (preventing path traversal and `Cargo.toml` injection), emits a fixed `Cargo.toml` (`wit-bindgen` only, no `build.rs`), scrubs LLM API-key environment variables (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `GOOGLE_API_KEY`), and rejects compile-time host file/env macros (`include_str!`, `include_bytes!`, `include!`, `env!`, `option_env!`, `#[path]`). Lexical filtering is defense-in-depth rather than an OS sandbox, so production deployments split the runtime host (`Dockerfile` `slim`, no Rust toolchain) from an isolated synthesis/build worker (`Dockerfile` `full`).
+   - Compiles the guard to `wasm32-wasip2`, submits it through `modwarden` admission, and hot-attaches it to the running server.
 
 ## Key Design Decisions
 

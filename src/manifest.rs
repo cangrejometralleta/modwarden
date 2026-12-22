@@ -5,6 +5,8 @@ use thiserror::Error;
 pub const DEFAULT_FUEL: u64 = 10_000_000;
 pub const DEFAULT_MEMORY_MIB: u32 = 64;
 pub const DEFAULT_TIMEOUT_MS: u64 = 2_000;
+pub const MIN_MODULE_NAME_LEN: usize = 2;
+pub const MAX_MODULE_NAME_LEN: usize = 41;
 
 /// Role of a WebAssembly module in a modwarden pipeline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -91,7 +93,7 @@ impl Manifest {
         let mut manifest: Manifest =
             toml::from_str(s).map_err(|e| ManifestError::Parse(e.to_string()))?;
 
-        validate_name(&manifest.name)?;
+        validate_module_name(&manifest.name)?;
 
         if manifest.role == ModuleRole::Guard {
             if manifest.capabilities.net.is_some() {
@@ -136,9 +138,10 @@ impl Manifest {
     }
 }
 
-fn validate_name(name: &str) -> Result<(), ManifestError> {
+/// Validates that a module or guard name matches `^[a-z][a-z0-9-]{1,40}$`.
+pub fn validate_module_name(name: &str) -> Result<(), ManifestError> {
     let bytes = name.as_bytes();
-    if bytes.len() < 2 || bytes.len() > 41 {
+    if bytes.len() < MIN_MODULE_NAME_LEN || bytes.len() > MAX_MODULE_NAME_LEN {
         return Err(ManifestError::InvalidName(name.to_string()));
     }
     if !bytes[0].is_ascii_lowercase() {

@@ -6,7 +6,8 @@ use modwarden::admission::store::AdmissionStore;
 use modwarden::events::JsonlSink;
 use modwarden::monitor::{read_alerts, Monitor, DEFAULT_BASELINE_RUNS};
 use modwarden::postmortem::{
-    resolve_target_dir, run_postmortem, MaliciousPostmortem, SpecGuardPostmortem,
+    build_guard_crate, resolve_target_dir, run_postmortem, MaliciousPostmortem, PostmortemArtifact,
+    SpecGuardPostmortem,
 };
 use modwarden::runtime::caps::seed_demo_hello_kv;
 use modwarden::runtime::{Runtime, RuntimeConfig};
@@ -271,4 +272,92 @@ fn missing_target_dir_defaults_inside_guard_dir() {
     let got = resolve_target_dir(None, &guard_dir).unwrap();
     assert!(got.is_absolute());
     assert_eq!(got, std::env::current_dir().unwrap().join(&guard_dir).join("target"));
+}
+
+#[test]
+fn build_guard_crate_rejects_invalid_guard_names_before_touching_disk() {
+    let sandbox = TempDir::new().unwrap();
+    let guards_dir = sandbox.path().join("guards");
+    std::fs::create_dir_all(&guards_dir).unwrap();
+    let wit_dir = common::repo_root().join("wit");
+
+    let bad_names = [
+        "../x",
+        "..\\x",
+        "a/../b",
+        "/etc/evil",
+        "C:\\evil",
+        "\\evil",
+        "guard\"name",
+        "a\"\n[build]\nrustc = \"evil",
+        "guard\nname",
+        "guard\r\nname",
+        "guard\0name",
+        "",
+        "a",
+        "1guard",
+        "-guard",
+        "Guard",
+        "guard_underscore",
+        &"a".repeat(42),
+    ];
+
+    for bad in bad_names {
+        let artifact = PostmortemArtifact {
+            guard_name: bad.to_string(),
+            report_markdown: "# Report".to_string(),
+            guard_lib_rs: "fn unused() {}".to_string(),
+            guard_manifest_toml: "name = \"ok-name\"\nversion = \"0.1.0\"\nrole = \"guard\"\n"
+                .to_string(),
+        };
+        let res = build_guard_crate(&guards_dir, &wit_dir, None, &artifact);
+        assert!(res.is_err(), "expected invalid guard_name {bad:?} to be rejected");
+
+        assert_eq!(
+            std::fs::read_dir(&guards_dir).unwrap().count(),
+            0,
+            "guards_dir must stay untouched for {bad:?}"
+        );
+        assert_eq!(
+            std::fs::read_dir(sandbox.path()).unwrap().count(),
+            1,
+            "no sibling traversal files may be created outside guards_dir for {bad:?}"
+        );
+    }
+}
+
+#[test]
+fn build_guard_crate_rejects_compile_time_host_macros_before_touching_disk() {
+    let sandbox = TempDir::new().unwrap();
+    let guards_dir = sandbox.path().join("guards");
+    std::fs::create_dir_all(&guards_dir).unwrap();
+    let wit_dir = common::repo_root().join("wit");
+
+    let dangerous_sources = [
+        r#"const LEAK: &str = include_str!("/etc/passwd");"#,
+        r#"const LEAK: &[u8] = core::include_bytes ! ("../../.env");"#,
+        r#"include!("../../src/main.rs");"#,
+        r#"const KEY: &str = env!("OPENAI_API_KEY");"#,
+        r#"const KEY: Option<&str> = std::option_env!("ANTHROPIC_API_KEY");"#,
+        r#"let _q = '"'; let s = r#include_str/*trick*/!(".env");"#,
+        r#"#[path = "../../src/settings.rs"] mod stolen;"#,
+        r#"#![cfg_attr(all(), path = "/etc/hosts")]"#,
+    ];
+
+    for bad_src in dangerous_sources {
+        let artifact = PostmortemArtifact {
+            guard_name: "safe-guard-name".to_string(),
+            report_markdown: "# Report".to_string(),
+            guard_lib_rs: bad_src.to_string(),
+            guard_manifest_toml:
+                "name = \"safe-guard-name\"\nversion = \"0.1.0\"\nrole = \"guard\"\n".to_string(),
+        };
+        let res = build_guard_crate(&guards_dir, &wit_dir, None, &artifact);
+        assert!(res.is_err(), "expected host macro in {bad_src:?} to be rejected");
+        assert_eq!(
+            std::fs::read_dir(&guards_dir).unwrap().count(),
+            0,
+            "guards_dir must stay untouched when guard_lib_rs is rejected"
+        );
+    }
 }

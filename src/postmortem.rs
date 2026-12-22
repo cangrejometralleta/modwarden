@@ -3,6 +3,7 @@ use crate::admission::review::{AdmissionDecision, Reviewer};
 use crate::admission::store::AdmissionStore;
 use crate::events::{read_jsonl, Event};
 use crate::llm::JsonChatModel;
+use crate::manifest::validate_module_name;
 use crate::monitor::{read_alerts, ActionRequired, Alert};
 use crate::ollama::OllamaClient;
 use anyhow::Context;
@@ -256,12 +257,30 @@ pub fn resolve_target_dir(target_dir: Option<&Path>, guard_dir: &Path) -> std::i
     }
 }
 
+const FORBIDDEN_HOST_MACROS: &[&str] = &[
+    "include",
+    "include_str",
+    "include_bytes",
+    "env",
+    "option_env",
+];
+
+const SCRUBBED_BUILD_ENV: &[&str] = &[
+    "OPENAI_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+];
+
 pub fn build_guard_crate(
     guards_work_dir: &Path,
     wit_dir: &Path,
     target_dir: Option<&Path>,
     artifact: &PostmortemArtifact,
 ) -> anyhow::Result<PathBuf> {
+    validate_module_name(&artifact.guard_name)?;
+    reject_host_macros(&artifact.guard_lib_rs)?;
+
     let guard_dir = guards_work_dir.join(&artifact.guard_name);
     if guard_dir.exists() {
         anyhow::bail!("guard directory already exists: {}", guard_dir.display());
@@ -298,6 +317,9 @@ pub fn build_guard_crate(
     cmd.args(["build", "--release", "--target", "wasm32-wasip2"])
         .current_dir(&guard_dir)
         .env("CARGO_TARGET_DIR", &effective_target);
+    for key in SCRUBBED_BUILD_ENV {
+        cmd.env_remove(key);
+    }
     if let Some(cfg) = effective_target
         .ancestors()
         .map(|a| a.join(".cargo").join("config.toml"))
@@ -387,4 +409,203 @@ pub fn run_postmortem(
         decision,
         pipeline_version,
     })
+}
+
+/// Rejects Rust compile-time host file/env macros and `#[path]` attributes before `cargo build`.
+pub fn reject_host_macros(source: &str) -> anyhow::Result<()> {
+    let clean = blank_non_code_spans(source);
+    check_forbidden_attributes(&clean)?;
+    check_forbidden_macros(&clean)
+}
+
+fn blank_non_code_spans(source: &str) -> Vec<u8> {
+    let bytes = source.as_bytes();
+    let n = bytes.len();
+    let mut out = vec![b' '; n];
+    let mut i = 0;
+
+    while i < n {
+        if i + 1 < n && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < n && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if i + 1 < n && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            let mut depth = 1usize;
+            i += 2;
+            while i < n && depth > 0 {
+                if i + 1 < n && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if i + 1 < n && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if let Some(end) = skip_raw_string(bytes, i) {
+            i = end;
+            continue;
+        }
+        if bytes[i] == b'"' {
+            i += 1;
+            while i < n {
+                if bytes[i] == b'\\' {
+                    i = (i + 2).min(n);
+                } else if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if let Some(end) = skip_char_literal(bytes, i) {
+            i = end;
+            continue;
+        }
+        out[i] = bytes[i];
+        i += 1;
+    }
+
+    out
+}
+
+fn skip_raw_string(bytes: &[u8], start: usize) -> Option<usize> {
+    let n = bytes.len();
+    let mut j = if bytes[start] == b'r' {
+        start + 1
+    } else if start + 1 < n && (bytes[start] == b'b' || bytes[start] == b'c') && bytes[start + 1] == b'r' {
+        start + 2
+    } else {
+        return None;
+    };
+
+    let mut hashes = 0usize;
+    while j < n && bytes[j] == b'#' {
+        hashes += 1;
+        j += 1;
+    }
+    if j >= n || bytes[j] != b'"' {
+        return None;
+    }
+
+    j += 1;
+    while j < n {
+        if bytes[j] == b'"' && j + hashes < n && bytes[j + 1..=j + hashes].iter().all(|&b| b == b'#') {
+            return Some(j + hashes + 1);
+        }
+        j += 1;
+    }
+    Some(n)
+}
+
+fn skip_char_literal(bytes: &[u8], start: usize) -> Option<usize> {
+    let n = bytes.len();
+    if bytes[start] != b'\'' {
+        return None;
+    }
+    if start + 3 < n && bytes[start + 1] == b'\\' && bytes[start + 3] == b'\'' {
+        return Some(start + 4);
+    }
+    if start + 2 < n && bytes[start + 1] != b'\\' && bytes[start + 1] != b'\'' && bytes[start + 2] == b'\'' {
+        return Some(start + 3);
+    }
+    None
+}
+
+fn check_forbidden_attributes(clean: &[u8]) -> anyhow::Result<()> {
+    let n = clean.len();
+    let mut i = 0;
+    while i < n {
+        if clean[i] != b'#' {
+            i += 1;
+            continue;
+        }
+        let mut j = skip_ws(clean, i + 1);
+        if j < n && clean[j] == b'!' {
+            j = skip_ws(clean, j + 1);
+        }
+        if j >= n || clean[j] != b'[' {
+            i += 1;
+            continue;
+        }
+        let mut depth = 1usize;
+        let attr_start = j + 1;
+        j += 1;
+        while j < n && depth > 0 {
+            if clean[j] == b'[' {
+                depth += 1;
+            } else if clean[j] == b']' {
+                depth -= 1;
+            }
+            j += 1;
+        }
+        let body = &clean[attr_start..j.saturating_sub(1)];
+        if contains_ident(body, "path") {
+            anyhow::bail!("guard source uses forbidden #[path] attribute");
+        }
+        i = j;
+    }
+    Ok(())
+}
+
+fn check_forbidden_macros(clean: &[u8]) -> anyhow::Result<()> {
+    let n = clean.len();
+    let mut i = 0;
+    while i < n {
+        if !is_ident_start(clean[i]) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < n && is_ident_continue(clean[i]) {
+            i += 1;
+        }
+        let ident = std::str::from_utf8(&clean[start..i]).unwrap_or("");
+        let after = skip_ws(clean, i);
+        if after < n && clean[after] == b'!' && FORBIDDEN_HOST_MACROS.contains(&ident) {
+            anyhow::bail!("guard source uses forbidden compile-time macro '{ident}!'");
+        }
+    }
+    Ok(())
+}
+
+fn contains_ident(slice: &[u8], target: &str) -> bool {
+    let mut i = 0;
+    while i < slice.len() {
+        if !is_ident_start(slice[i]) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < slice.len() && is_ident_continue(slice[i]) {
+            i += 1;
+        }
+        if &slice[start..i] == target.as_bytes() {
+            return true;
+        }
+    }
+    false
+}
+
+fn skip_ws(bytes: &[u8], mut idx: usize) -> usize {
+    while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
+        idx += 1;
+    }
+    idx
+}
+
+fn is_ident_start(b: u8) -> bool {
+    b.is_ascii_alphabetic() || b == b'_'
+}
+
+fn is_ident_continue(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
 }
