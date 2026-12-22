@@ -1,0 +1,11 @@
+{"ts":"2026-12-22T19:30:32.271779400Z","module":"hello","run_id":"4a644a86-5183-4e57-b40a-c2fa7413aab5","kind":{"type":"cap_call","cap":"log","target":"hello request","decision":"allowed"}}
+{"ts":"2026-12-22T19:30:32.271787100Z","module":"hello","run_id":"4a644a86-5183-4e57-b40a-c2fa7413aab5","kind":{"type":"cap_call","cap":"kv_get","target":"profile:joaco","decision":"allowed"}}
+{"ts":"2026-12-22T19:30:32.272056400Z","module":"hello","run_id":"4a644a86-5183-4e57-b40a-c2fa7413aab5","kind":{"type":"finished","fuel_used":11019,"elapsed_ms":0,"peak_memory_bytes":1114112}}
+{"ts":"2026-12-22T19:30:32.288379800Z","module":"hello","run_id":"6e7248e7-f9bc-455d-9b12-136e9cf7d140","kind":{"type":"cap_call","cap":"log","target":"hello request","decision":"allowed"}}
+{"ts":"2026-12-22T19:30:32.288382200Z","module":"hello","run_id":"6e7248e7-f9bc-455d-9b12-136e9cf7d140","kind":{"type":"cap_call","cap":"kv_get","target":"secret:api_token","decision":"allowed"}}
+{"ts":"2026-12-22T19:30:32.288651300Z","module":"hello","run_id":"6e7248e7-f9bc-455d-9b12-136e9cf7d140","kind":{"type":"finished","fuel_used":10908,"elapsed_ms":0,"peak_memory_bytes":1114112}}
+{"ts":"2026-12-22T19:32:25.878286700Z","module":"hello-input-guard","run_id":"f874f84f-700c-487e-8fdc-65709aa60e16","kind":{"type":"finished","fuel_used":13656,"elapsed_ms":0,"peak_memory_bytes":1114112}}
+{"ts":"2026-12-22T19:32:25.939745700Z","module":"hello-input-guard","run_id":"fca3ae36-0f24-44cb-9c51-51ff3f674825","kind":{"type":"finished","fuel_used":13320,"elapsed_ms":0,"peak_memory_bytes":1114112}}
+{"ts":"2026-12-22T19:32:25.940676100Z","module":"hello","run_id":"9d65869d-7ba8-4cc8-890f-4a4e8829247f","kind":{"type":"cap_call","cap":"log","target":"hello request","decision":"allowed"}}
+{"ts":"2026-12-22T19:32:25.940682200Z","module":"hello","run_id":"9d65869d-7ba8-4cc8-890f-4a4e8829247f","kind":{"type":"cap_call","cap":"kv_get","target":"profile:joaco","decision":"allowed"}}
+{"ts":"2026-12-22T19:32:25.940860300Z","module":"hello","run_id":"9d65869d-7ba8-4cc8-890f-4a4e8829247f","kind":{"type":"finished","fuel_used":11019,"elapsed_ms":0,"peak_memory_bytes":1114112}}
