@@ -1,4 +1,4 @@
-mod common;
+use crate::common;
 
 use modwarden::events::{EventKind, MemorySink, TrapReason};
 use modwarden::manifest::Manifest;

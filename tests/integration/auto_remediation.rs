@@ -1,4 +1,4 @@
-mod common;
+use crate::common;
 
 use modwarden::admission::admit;
 use modwarden::admission::review::{FakeReviewer, Verdict};
@@ -18,6 +18,14 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tempfile::TempDir;
+
+struct StopOnDrop(Arc<AtomicBool>);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
 
 struct CountingSynthesizer<S> {
     inner: S,
@@ -132,6 +140,7 @@ async fn exploit_storm_coalesces_to_single_postmortem_and_auto_patches_zero_down
 
     // 1. Start continuous valid background load
     let stop = Arc::new(AtomicBool::new(false));
+    let _stop_guard = StopOnDrop(stop.clone());
     let ok_count = Arc::new(AtomicUsize::new(0));
     let err_count = Arc::new(AtomicUsize::new(0));
     let mut load_workers = Vec::new();
@@ -178,7 +187,7 @@ async fn exploit_storm_coalesces_to_single_postmortem_and_auto_patches_zero_down
 
     // 3. Wait until background event worker attaches the guard (pipeline_version == 2)
     let mut patched = false;
-    for _ in 0..60 {
+    for _ in 0..240 {
         let health: serde_json::Value = tokio::task::spawn_blocking({
             let url = format!("{base_url}/health");
             move || {

@@ -1,4 +1,4 @@
-mod common;
+use crate::common;
 
 use assert_cmd::Command;
 use httpmock::prelude::*;

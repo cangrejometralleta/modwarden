@@ -1,4 +1,4 @@
-mod common;
+use crate::common;
 
 use modwarden::admission::inspect::{check, component_imports};
 use modwarden::manifest::Manifest;

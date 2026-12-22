@@ -1,0 +1,32 @@
+mod common;
+
+#[path = "integration/admission_static.rs"]
+mod admission_static;
+#[path = "integration/api_architecture.rs"]
+mod api_architecture;
+#[path = "integration/auto_remediation.rs"]
+mod auto_remediation;
+#[path = "integration/caps.rs"]
+mod caps;
+#[path = "integration/cli.rs"]
+mod cli;
+#[path = "integration/detectors.rs"]
+mod detectors;
+#[path = "integration/guests_build.rs"]
+mod guests_build;
+#[path = "integration/live_pipeline.rs"]
+mod live_pipeline;
+#[path = "integration/llm_providers.rs"]
+mod llm_providers;
+#[path = "integration/manifest.rs"]
+mod manifest;
+#[path = "integration/monitor.rs"]
+mod monitor;
+#[path = "integration/postmortem.rs"]
+mod postmortem;
+#[path = "integration/review.rs"]
+mod review;
+#[path = "integration/run_gate.rs"]
+mod run_gate;
+#[path = "integration/runtime_limits.rs"]
+mod runtime_limits;

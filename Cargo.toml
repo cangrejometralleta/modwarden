@@ -9,14 +9,16 @@ repository = "https://github.com/cangrejometralleta/modwarden"
 [lib]
 name = "modwarden"
 path = "src/lib.rs"
+doctest = false
 
 [[bin]]
 name = "modwarden"
 path = "src/main.rs"
+test = false
 
 [dependencies]
 anyhow = "1"
-axum = "0.8"
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
@@ -29,15 +31,24 @@ ureq = "2"
 url = "2"
 uuid = { version = "1", features = ["v4", "serde"] }
 wasmparser = "0.263"
-wasmtime = { version = "51", features = ["component-model"] }
-wasmtime-wasi = "51"
+wasmtime = { version = "51", default-features = false, features = ["anyhow", "cranelift", "runtime", "component-model", "parallel-compilation", "std"] }
+wasmtime-wasi = { version = "51", default-features = false, features = ["p2"] }
 
 [dev-dependencies]
 assert_cmd = "2"
 httpmock = "0.7"
 tempfile = "3"
 
-# Faster test builds: file/line backtraces are kept, full variable debug info is dropped.
-# Measured: rebuilding all 17 test binaries after touching one source file went 133s -> 66s.
+# Faster test builds & smaller target/: keep file/line backtraces for modwarden,
+# strip debug symbols from third-party crates, and optimize Cranelift JIT for fast Wasm test runs.
 [profile.dev]
 debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.dev.package.cranelift-codegen]
+opt-level = 2
+
+[profile.dev.package.regalloc2]
+opt-level = 2

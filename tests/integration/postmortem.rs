@@ -1,4 +1,4 @@
-mod common;
+use crate::common;
 
 use modwarden::admission::admit;
 use modwarden::admission::review::{AdmissionDecision, FakeReviewer, Verdict};
@@ -15,6 +15,14 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use tempfile::TempDir;
+
+struct StopOnDrop(Arc<AtomicBool>);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
 
 fn stage_hello(dest: &TempDir) -> PathBuf {
     let dir = dest.path().join("hello");
@@ -80,6 +88,7 @@ async fn end_to_end_exploit_triggers_postmortem_and_patches_live_server_zero_dow
 
     // 1. Start continuous background valid traffic
     let stop = Arc::new(AtomicBool::new(false));
+    let _stop_guard = StopOnDrop(stop.clone());
     let ok_count = Arc::new(AtomicUsize::new(0));
     let err_count = Arc::new(AtomicUsize::new(0));
     let mut workers = Vec::new();

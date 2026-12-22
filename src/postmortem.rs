@@ -298,6 +298,13 @@ pub fn build_guard_crate(
     cmd.args(["build", "--release", "--target", "wasm32-wasip2"])
         .current_dir(&guard_dir)
         .env("CARGO_TARGET_DIR", &effective_target);
+    if let Some(cfg) = effective_target
+        .ancestors()
+        .map(|a| a.join(".cargo").join("config.toml"))
+        .find(|p| p.is_file())
+    {
+        cmd.arg("--config").arg(cfg);
+    }
 
     let output = cmd.output().context("failed to run cargo build for guard")?;
     if !output.status.success() {

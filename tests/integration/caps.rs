@@ -1,4 +1,4 @@
-mod common;
+use crate::common;
 
 use httpmock::prelude::*;
 use modwarden::events::{CallDecision, Cap, EventKind, MemorySink};

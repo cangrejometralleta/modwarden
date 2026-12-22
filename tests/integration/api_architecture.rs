@@ -1,4 +1,4 @@
-mod common;
+use crate::common;
 
 use modwarden::admission::admit;
 use modwarden::admission::review::{FakeReviewer, Verdict};

@@ -1,4 +1,4 @@
-mod common;
+use crate::common;
 
 use modwarden::admission::admit;
 use modwarden::admission::review::{AdmissionDecision, FakeReviewer, Verdict};
@@ -12,6 +12,14 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use tempfile::TempDir;
+
+struct StopOnDrop(Arc<AtomicBool>);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
 
 fn stage_built_guest(guest_name: &str, crate_name: &str, dest: &TempDir, dir_name: &str) -> PathBuf {
     let dir = dest.path().join(dir_name);
@@ -179,6 +187,7 @@ async fn zero_downtime_under_concurrent_load_during_guard_hot_attach() {
     let (base_url, _) = start_test_server(&state_dir, &hello_dir).await;
 
     let stop = Arc::new(AtomicBool::new(false));
+    let _stop_guard = StopOnDrop(stop.clone());
     let ok_count = Arc::new(AtomicUsize::new(0));
     let err_count = Arc::new(AtomicUsize::new(0));
 
