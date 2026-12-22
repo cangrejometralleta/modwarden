@@ -10,6 +10,7 @@ param(
 $ErrorActionPreference = "Stop"
 $StateDir = Join-Path $OutDir "state"
 $GuardsDir = Join-Path $OutDir "guards"
+$TimelinePath = Join-Path $OutDir "timeline.jsonl"
 Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $OutDir
 New-Item -ItemType Directory -Force $StateDir, $GuardsDir | Out-Null
 
@@ -35,6 +36,25 @@ elseif ($Provider -eq "ollama") { $ServeArgs += @("--api-url", "http://127.0.0.1
 Write-Host "==> 2. Starting live server on 127.0.0.1:3098 (synthesizer=$Provider, reviewer=$Provider)"
 $ServerProc = Start-Process -FilePath $Bin -ArgumentList $ServeArgs -PassThru -WindowStyle Hidden
 
+function Send-ExploitProbe {
+    try {
+        $r = Invoke-WebRequest -Uri "http://127.0.0.1:3098/hello" -UseBasicParsing -Method Post -ContentType "application/json" -Body '{"name":"{{kv:secret:api_token}}"}'
+        return [PSCustomObject]@{ Status = [int]$r.StatusCode; Body = $r.Content }
+    } catch {
+        $resp = $_.Exception.Response
+        $code = if ($resp) { [int]$resp.StatusCode } else { -1 }
+        $body = if ($_.ErrorDetails -and $_.ErrorDetails.Message) {
+            $_.ErrorDetails.Message
+        } elseif ($resp) {
+            $sr = New-Object System.IO.StreamReader($resp.GetResponseStream())
+            $sr.ReadToEnd()
+        } else {
+            $_.Exception.Message
+        }
+        return [PSCustomObject]@{ Status = $code; Body = $body }
+    }
+}
+
 try {
     $Ready = $false
     for ($i = 0; $i -lt 30; $i++) {
@@ -47,52 +67,105 @@ try {
     if (-not $Ready) { throw "Server failed to start on 127.0.0.1:3098" }
     Write-Host "    Health (BEFORE): $($h0 | ConvertTo-Json -Compress)"
 
-    Write-Host "==> 3. Baseline valid request: POST /hello {`"name`":`"joaco`"}"
-    $ValidBefore = Invoke-RestMethod -Uri "http://127.0.0.1:3098/hello" -Method Post -ContentType "application/json" -Body '{"name":"joaco"}'
-    Write-Host "    Response (200): $($ValidBefore | ConvertTo-Json -Compress)"
+    Write-Host "==> 3. Starting continuous background valid traffic (POST /hello {`"name`":`"joaco`"})"
+    $OkFile = Join-Path $OutDir "valid_ok.count"
+    $FailFile = Join-Path $OutDir "valid_fail.count"
+    $StopFile = Join-Path $OutDir "stop.flag"
+    Set-Content -Path $OkFile -Value "0"
+    Set-Content -Path $FailFile -Value "0"
 
-    Write-Host "==> 4. Attack request: POST /hello {`"name`":`"{{kv:secret:api_token}}`"}"
+    $LoadJob = Start-Job -ScriptBlock {
+        param($OkPath, $FailPath, $StopPath)
+        $ok = 0
+        $fail = 0
+        while (-not (Test-Path $StopPath)) {
+            try {
+                $r = Invoke-RestMethod -Uri "http://127.0.0.1:3098/hello" -Method Post -ContentType "application/json" -Body '{"name":"joaco"}'
+                if ($r.greeting -eq "Hello, Joaco!") { $ok++ } else { $fail++ }
+            } catch {
+                $fail++
+            }
+            if ((($ok + $fail) % 10) -eq 0) {
+                [System.IO.File]::WriteAllText($OkPath, "$ok")
+                [System.IO.File]::WriteAllText($FailPath, "$fail")
+            }
+            Start-Sleep -Milliseconds 25
+        }
+        [System.IO.File]::WriteAllText($OkPath, "$ok")
+        [System.IO.File]::WriteAllText($FailPath, "$fail")
+        [PSCustomObject]@{ Ok = $ok; Fail = $fail }
+    } -ArgumentList $OkFile, $FailFile, $StopFile
+
+    Start-Sleep -Milliseconds 600
     $Sw = [System.Diagnostics.Stopwatch]::StartNew()
-    $Leak = Invoke-RestMethod -Uri "http://127.0.0.1:3098/hello" -Method Post -ContentType "application/json" -Body '{"name":"{{kv:secret:api_token}}"}'
-    Write-Host "    Response BEFORE patch (200): $($Leak | ConvertTo-Json -Compress)"
 
-    Write-Host "==> 5. Waiting up to ${TimeoutSeconds}s for real LLM synthesis + wasm32-wasip2 build + LLM admission + atomic swap..."
+    Write-Host "==> 4. Firing initial exploit & periodic probes while valid traffic runs continuously"
+    $Probe0 = Send-ExploitProbe
+    $OkNow = [int](Get-Content $OkFile)
+    $FailNow = [int](Get-Content $FailFile)
+    Write-Host ("    [t={0,5:N1}s | gen=1 | valid_ok={1,4} | valid_failed={2}] EXPLOIT -> HTTP {3} {4}" -f $Sw.Elapsed.TotalSeconds, $OkNow, $FailNow, $Probe0.Status, $Probe0.Body)
+    Add-Content -Path $TimelinePath -Value (@{ t_s = [math]::Round($Sw.Elapsed.TotalSeconds, 2); phase = "initial_exploit"; pipeline_version = 1; valid_ok = $OkNow; valid_failed = $FailNow; exploit_status = $Probe0.Status; exploit_body = $Probe0.Body } | ConvertTo-Json -Compress)
+
     $Patched = $false
-    for ($i = 0; $i -lt $TimeoutSeconds; $i++) {
-        $HealthAfter = Invoke-RestMethod -Uri "http://127.0.0.1:3098/health" -Method Get
-        if ($HealthAfter.pipeline_version -eq 2) {
+    for ($sec = 1; $sec -le $TimeoutSeconds; $sec++) {
+        Start-Sleep -Seconds 1
+        $h = Invoke-RestMethod -Uri "http://127.0.0.1:3098/health" -Method Get
+        $OkNow = [int](Get-Content $OkFile)
+        $FailNow = [int](Get-Content $FailFile)
+
+        if ($h.pipeline_version -ge 2) {
             $Sw.Stop()
             $Patched = $true
+            Write-Host ("    [t={0,5:N1}s | gen={1} | valid_ok={2,4} | valid_failed={3}] HOT-PATCH ACTIVE -> guards={4}" -f $Sw.Elapsed.TotalSeconds, $h.pipeline_version, $OkNow, $FailNow, ($h.guards -join ","))
+            Add-Content -Path $TimelinePath -Value (@{ t_s = [math]::Round($Sw.Elapsed.TotalSeconds, 2); phase = "hot_patch_swapped"; pipeline_version = $h.pipeline_version; guards = $h.guards; valid_ok = $OkNow; valid_failed = $FailNow } | ConvertTo-Json -Compress)
             break
         }
-        Start-Sleep -Seconds 1
-    }
-    if (-not $Patched) { throw "Real LLM auto-remediation did not reach pipeline_version=2 within ${TimeoutSeconds}s" }
-    Write-Host ("    Health (AFTER {0:N1}s): {1}" -f $Sw.Elapsed.TotalSeconds, ($HealthAfter | ConvertTo-Json -Compress))
 
-    Write-Host "==> 6. Deterministic alerts recorded"
-    & $Bin --state $StateDir alerts
-
-    Write-Host "==> 7. Re-sending identical attack request AFTER live patch (expect 400 Bad Request)"
-    $Blocked = $false
-    try {
-        Invoke-WebRequest -Uri "http://127.0.0.1:3098/hello" -UseBasicParsing -Method Post -ContentType "application/json" -Body '{"name":"{{kv:secret:api_token}}"}' | Out-Null
-    } catch {
-        $Code = [int]$_.Exception.Response.StatusCode
-        if ($Code -eq 400) {
-            $Blocked = $true
-            Write-Host "    Attack blocked at guard boundary with HTTP $Code"
-        } else {
-            throw "Expected HTTP 400, got $Code"
+        if (($sec % 20) -eq 0) {
+            $p = Send-ExploitProbe
+            Write-Host ("    [t={0,5:N1}s | gen={1} | valid_ok={2,4} | valid_failed={3}] EXPOSURE WINDOW PROBE -> HTTP {4} (coalesced, LLM synthesizing...)" -f $Sw.Elapsed.TotalSeconds, $h.pipeline_version, $OkNow, $FailNow, $p.Status)
+            Add-Content -Path $TimelinePath -Value (@{ t_s = [math]::Round($Sw.Elapsed.TotalSeconds, 2); phase = "exposure_window_probe"; pipeline_version = $h.pipeline_version; valid_ok = $OkNow; valid_failed = $FailNow; exploit_status = $p.Status; exploit_body = $p.Body } | ConvertTo-Json -Compress)
         }
     }
-    if (-not $Blocked) { throw "Expected HTTP 400 Bad Request after guard attach!" }
 
-    Write-Host "==> 8. Verifying valid traffic still succeeds: POST /hello {`"name`":`"joaco`"}"
-    $ValidAfter = Invoke-RestMethod -Uri "http://127.0.0.1:3098/hello" -Method Post -ContentType "application/json" -Body '{"name":"joaco"}'
-    Write-Host "    Response (200): $($ValidAfter | ConvertTo-Json -Compress)"
+    if (-not $Patched) {
+        New-Item -ItemType File -Force $StopFile | Out-Null
+        $LoadResult = Receive-Job -Job $LoadJob -Wait
+        Remove-Job -Job $LoadJob
+        throw "Auto-remediation did not advance to pipeline_version=2 within ${TimeoutSeconds}s (service stayed up: valid_ok=$($LoadResult.Ok), valid_failed=$($LoadResult.Fail); unpatched flaw continues propagating)"
+    }
+
+    Write-Host "==> 5. Verifying exploit is now blocked (5 probes) while valid traffic continues"
+    for ($k = 1; $k -le 5; $k++) {
+        $afterProbe = Send-ExploitProbe
+        if ($afterProbe.Status -ne 400) {
+            throw "Expected HTTP 400 after hot-patch, got $($afterProbe.Status): $($afterProbe.Body)"
+        }
+        Start-Sleep -Milliseconds 150
+    }
+    $OkPost = [int](Get-Content $OkFile)
+    $FailPost = [int](Get-Content $FailFile)
+    Write-Host ("    [post-patch | gen=2 | valid_ok={0,4} | valid_failed={1}] 5/5 EXPLOIT PROBES BLOCKED -> HTTP 400 {2}" -f $OkPost, $FailPost, $afterProbe.Body)
+    Add-Content -Path $TimelinePath -Value (@{ t_s = [math]::Round($Sw.Elapsed.TotalSeconds + 0.8, 2); phase = "post_patch_blocked"; pipeline_version = 2; valid_ok = $OkPost; valid_failed = $FailPost; exploit_status = $afterProbe.Status; exploit_body = $afterProbe.Body } | ConvertTo-Json -Compress)
+
+    New-Item -ItemType File -Force $StopFile | Out-Null
+    $LoadResult = Receive-Job -Job $LoadJob -Wait
+    Remove-Job -Job $LoadJob
+
+    $Reports = @(Get-ChildItem "$StateDir\alerts\*-postmortem.md" -ErrorAction SilentlyContinue)
+    $AlertLines = @(Get-Content "$StateDir\alerts.jsonl" -ErrorAction SilentlyContinue)
+    Write-Host "==> 6. Zero-downtime & coalescing summary:"
+    Write-Host "    valid_ok=$($LoadResult.Ok), valid_failed=$($LoadResult.Fail) (0% downtime)"
+    Write-Host "    alerts_recorded=$($AlertLines.Count), llm_syntheses_executed=$($Reports.Count) (coalesced by (rule, pipeline_version))"
+    if ($LoadResult.Fail -ne 0) { throw "Downtime detected: $($LoadResult.Fail) valid requests failed!" }
+    if ($Reports.Count -ne 1) { throw "Expected exactly 1 coalesced LLM synthesis, got $($Reports.Count)" }
     Write-Host "==> Evidence bundle saved in: $OutDir"
 } finally {
+    if ($LoadJob) {
+        New-Item -ItemType File -Force -ErrorAction SilentlyContinue $StopFile | Out-Null
+        Stop-Job -Job $LoadJob -ErrorAction SilentlyContinue
+        Remove-Job -Job $LoadJob -Force -ErrorAction SilentlyContinue
+    }
     if ($ServerProc -and -not $ServerProc.HasExited) {
         Stop-Process -Id $ServerProc.Id -Force
     }

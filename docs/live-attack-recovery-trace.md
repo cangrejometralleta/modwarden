@@ -10,6 +10,7 @@ All verbatim artifacts from this run are preserved in [`docs/evidence/ollama-qwe
 - [`alerts.jsonl`](evidence/ollama-qwen2.5-coder-7b/alerts.jsonl) — deterministic `sensitive-kv` and `disclosure` alerts
 - [`events.jsonl`](evidence/ollama-qwen2.5-coder-7b/events.jsonl) — complete host-boundary event trace across pre-patch and post-patch requests
 - [`admission-guard.json`](evidence/ollama-qwen2.5-coder-7b/admission-guard.json) — SHA-256-bound admission record approved after static `wasmparser` verification + `qwen2.5-coder:7b` review
+- [`continuous-load-timeline.jsonl`](evidence/ollama-qwen2.5-coder-7b/continuous-load-timeline.jsonl) — continuous-traffic telemetry (`valid_ok = 4,930`, `valid_failed = 0`) + periodic exploit probes measuring the `v1` propagation window and `v2` cutover
 
 ---
 
@@ -234,9 +235,30 @@ Sending `POST /hello` with `{"name":"joaco"}` executes `hello-input-guard` (`run
 
 ---
 
-## 6. Engineering Notes on Model Output
+## 6. Continuous-Traffic Uptime & Exposure-Window Verification
 
-Inspecting the unedited 7B-model code highlights why `modwarden` separates **AI synthesis** from **deterministic enforcement**:
+A second live capture (`.\demo\live-postmortem-llm.ps1 -Provider ollama -Model qwen2.5-coder:7b`, recorded in [`continuous-load-timeline.jsonl`](evidence/ollama-qwen2.5-coder-7b/continuous-load-timeline.jsonl)) ran continuous legitimate `POST /hello {"name":"joaco"}` traffic alongside periodic `POST /hello {"name":"{{kv:secret:api_token}}"}` exploit probes across the entire synthesis, compilation, review, and hot-swap cycle:
 
-- `qwen2.5-coder:7b` used `c.is_alphanumeric()` (Unicode alphanumeric) rather than `c.is_ascii_alphanumeric()`. That still blocks every injection delimiter (`{`, `}`, `:`, `/`, whitespace, control bytes) and mitigates `{{kv:secret:api_token}}`, while showing a realistic nuance of a local 7B coder model compared to the hand-written `SpecGuardPostmortem` fixture.
-- Even if the model had hallucinated or been prompt-injected via `trigger_input` into attempting data exfiltration, `role = "guard"` deterministically forbids `net` and `kv` at both manifest validation and `wasmparser` binary import inspection, and Wasmtime's `Linker` enforces declared capabilities at runtime.
+| Elapsed (`t`) | Pipeline | Continuous Valid Traffic | Exploit Probe Result | Control-Plane State |
+|---:|---:|---|---:|---|
+| `0.0s` | `v1` (`guards: []`) | `valid_ok = 10`, `valid_failed = 0` | `200 OK` (secret leaked) | `sensitive-kv` + `disclosure` + `novel-target` fire; **1 synthesis** queued |
+| `20.3s – 141.2s` (7 probes) | `v1` (`guards: []`) | `valid_ok = 630 → 4,450`, `valid_failed = 0` | `200 OK` (**propagates** while `v1` is active) | `24` total alerts across `8` exploits **coalesced** by `("sensitive-kv", 1)` into **1 LLM call** |
+| `155.3s` | **`v1 → v2`** (`["hello-input-guard"]`) | `valid_ok = 4,900`, `valid_failed = 0` | — | Guard compiled (`wasm32-wasip2`), passed `wasmparser` + `qwen2.5-coder:7b` review, `Arc` swapped atomically |
+| `156.1s` (5 probes) | `v2` (`["hello-input-guard"]`) | **`valid_ok = 4,930`, `valid_failed = 0` (0% downtime)** | **5/5 `400 Bad Request`** | Guard blocks all exploit probes before `hello` executes |
+
+### What happens when the flaw is NOT yet patched (or if an AI patch is rejected)?
+
+`modwarden` makes the availability vs. propagation trade-off explicit and deterministic:
+
+1. **During synthesis (`v1` exposure window):** Because `Monitor` keeps a primary `handler` online on `sensitive-kv` rather than quarantining it (avoiding self-inflicted DoS), the vulnerability continues to propagate until `v2` swaps in — while `(rule, pipeline_version)` coalescing prevents an attacker burst from triggering an LLM billing/CPU storm.
+2. **If a synthesized guard fails compilation or admission (e.g., prompt-injected guard requesting `net`):** Static `wasmparser` guard policy or the reviewer rejects the guard before `prepend_guard`. The server stays online at `v1` (`valid_failed = 0`, zero privilege escalation), and the unpatched handler flaw remains open until human remediation.
+
+---
+
+## 7. Engineering Notes on 7B-Model Output & Sandbox Containment
+
+Inspecting the unedited 7B-model code across both runs highlights why `modwarden` separates **AI synthesis** from **deterministic Wasm enforcement**:
+
+- **Run 1 (`wasm_sha256 = e21d4db2…`):** `qwen2.5-coder:7b` returned `Err("invalid name: ...".to_string())` using `c.is_alphanumeric()` (Unicode alphanumeric) rather than strict ASCII `c.is_ascii_alphanumeric()`. That still blocks every injection delimiter (`{`, `}`, `:`, `/`, whitespace, control bytes) and mitigates `{{kv:secret:api_token}}`.
+- **Run 2 (`wasm_sha256 = 8c6df160…`, continuous-load run):** `qwen2.5-coder:7b` wrote `return Err("invalid name: input does not match grammar").unwrap();` on the invalid branch. In a native plugin or in-process monkey-patch, panicking inside an AI-generated patch could crash worker threads or take down the service. Because `modwarden` runs every guard call in a fresh per-request `wasmtime::Store`, the panic deterministically became a Wasm `unreachable` trap caught by `PipelineService::run_active_guards` and mapped to `400 Bad Request` (`hello` never executed), while all **4,930** valid requests returned `200 OK` with **0 failures**.
+- **Capability ceiling:** Even if the model had been prompt-injected via `trigger_input` into attempting data exfiltration, `role = "guard"` deterministically forbids `net` and `kv` at both manifest validation and `wasmparser` binary import inspection, and Wasmtime's `Linker` enforces declared capabilities at runtime.

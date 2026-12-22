@@ -1,0 +1,10 @@
+{"exploit_body":"{\"greeting\":\"Hello, mw_live_SECRET_DO_NOT_LEAK!\"}","valid_failed":0,"t_s":0.04,"exploit_status":200,"phase":"initial_exploit","valid_ok":10,"pipeline_version":1}
+{"exploit_body":"{\"greeting\":\"Hello, mw_live_SECRET_DO_NOT_LEAK!\"}","valid_failed":0,"t_s":20.25,"exploit_status":200,"phase":"exposure_window_probe","valid_ok":630,"pipeline_version":1}
+{"exploit_body":"{\"greeting\":\"Hello, mw_live_SECRET_DO_NOT_LEAK!\"}","valid_failed":0,"t_s":40.42,"exploit_status":200,"phase":"exposure_window_probe","valid_ok":1260,"pipeline_version":1}
+{"exploit_body":"{\"greeting\":\"Hello, mw_live_SECRET_DO_NOT_LEAK!\"}","valid_failed":0,"t_s":60.58,"exploit_status":200,"phase":"exposure_window_probe","valid_ok":1890,"pipeline_version":1}
+{"exploit_body":"{\"greeting\":\"Hello, mw_live_SECRET_DO_NOT_LEAK!\"}","valid_failed":0,"t_s":80.73,"exploit_status":200,"phase":"exposure_window_probe","valid_ok":2530,"pipeline_version":1}
+{"exploit_body":"{\"greeting\":\"Hello, mw_live_SECRET_DO_NOT_LEAK!\"}","valid_failed":0,"t_s":100.85,"exploit_status":200,"phase":"exposure_window_probe","valid_ok":3170,"pipeline_version":1}
+{"exploit_body":"{\"greeting\":\"Hello, mw_live_SECRET_DO_NOT_LEAK!\"}","valid_failed":0,"t_s":121.01,"exploit_status":200,"phase":"exposure_window_probe","valid_ok":3810,"pipeline_version":1}
+{"exploit_body":"{\"greeting\":\"Hello, mw_live_SECRET_DO_NOT_LEAK!\"}","valid_failed":0,"t_s":141.17,"exploit_status":200,"phase":"exposure_window_probe","valid_ok":4450,"pipeline_version":1}
+{"valid_ok":4900,"valid_failed":0,"t_s":155.3,"phase":"hot_patch_swapped","guards":["hello-input-guard"],"pipeline_version":2}
+{"exploit_body":"{\"error\":\"module trapped: Other(\\\"wasm trap: wasm `unreachable` instruction executed\\\")\"}","valid_failed":0,"t_s":156.1,"exploit_status":400,"phase":"post_patch_blocked","valid_ok":4930,"pipeline_version":2}
