@@ -1,45 +1,80 @@
 # modwarden
 
-Prototype of a live WebAssembly platform that runs an intentionally vulnerable service against an explicit spec, detects exploits deterministically, and lets an AI **postmortem agent** synthesize, admit, and hot-attach a protective Wasm guard module **live with zero downtime**.
+[![CI](https://github.com/cangrejometralleta/modwarden/actions/workflows/ci.yml/badge.svg)](https://github.com/cangrejometralleta/modwarden/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-**The LLM judges and synthesizes, it does not enforce.**
+Putting an LLM in front of every HTTP request is slow and vulnerable to prompt injection, while killing a compromised handler to stop an exploit causes immediate downtime. **modwarden** runs HTTP handlers as deny-by-default WebAssembly components (`wasmtime`, `wasm32-wasip2`), detects exploits deterministically at the host boundary, and lets an off-path AI agent synthesize, verify, and hot-attach a zero-capability Wasm guard live — **without dropping a single valid request**.
 
-- **Vulnerable Hello World Spec ([`docs/hello-spec.md`](docs/hello-spec.md))**: `POST /hello` greets users from a public `profile:<name>` KV store, but `guests/hello` ships with a `{{kv:<key>}}` injection flaw that can leak `secret:*` keys.
-- **Execution & Live Pipeline**: `wasmtime` Component Model (`wasm32-wasip2`) with deny-by-default capabilities (`net`, `kv`, `log`), fuel, memory limits, and epoch timeouts. The HTTP server executes an atomic `[guards...] -> hello` Wasm chain (`Arc<PipelineSnapshot>`) so newly admitted guards hot-attach without dropping a single in-flight request.
-- **Deterministic Monitor & Event-Driven Remediation**: audits every host call. Rogue capability violations (`denied-call`) quarantine offending modules, while spec violations on the primary handler (`sensitive-kv`) keep the service online and emit a non-blocking `PostmortemRemediation` event. A background worker coalesces incident bursts by `(rule, pipeline_version)` — so 1,000 concurrent exploits trigger **exactly one** LLM synthesis, never per-request LLM calls — then compiles, admits, and hot-attaches the new Wasm guard automatically. Rule triggers (including memory/fuel anomalies, input-taint and response-disclosure checks) are documented in [docs/monitor-rules.md](docs/monitor-rules.md).
-- **Admission & Guard Policy**: static `wasmparser` import verification (hard barrier: `role = "guard"` modules can never request `net` or `kv`) plus a local LLM reviewer (Ollama) that can only tighten restrictions.
+> **Core rule:** *The LLM judges and synthesizes; it never enforces.* Capability limits are enforced deterministically by `wasmparser`, SHA-256 admission records, and the `wasmtime` host linker.
 
-The two questions it answers:
-1. *Can an agent patch a live vulnerability with zero downtime?* Yes — by compiling, admitting, and atomically prepending a zero-capability Wasm guard module in front of the live handler (see the recorded `qwen2.5-coder:7b` run in [`docs/live-attack-recovery-trace.md`](docs/live-attack-recovery-trace.md)).
-2. *What happens if the reviewer or postmortem agent is prompt-injected?* **At Wasm runtime**, blast radius is bounded deterministically at the host boundary: a module can only call capabilities declared in `module.toml` and verified in its `.wasm` imports (`role = "guard"` can never import `net` or `kv`, and `denied-call` quarantines rogue modules). **At guard compile time**, `build_guard_crate` runs `rustc` before `admit()`: it validates `guard_name` (`^[a-z][a-z0-9-]{1,40}$`), writes a fixed `Cargo.toml` (`wit-bindgen` only, no `build.rs`), strips LLM API-key environment variables, and rejects compile-time host macros (`include_str!`, `include_bytes!`, `include!`, `env!`, `option_env!`, `#[path]`). Because `rustc` itself is not an OS sandbox against compiler resource exhaustion, production deployments isolate guard compilation from the live runtime (`Dockerfile` `slim` vs. `full` targets; see [`docs/design.md`](docs/design.md)).
+![Live exploit, exposure window, and zero-downtime AI hot-patch](docs/assets/live-demo.gif)
 
-See [`docs/hello-spec.md`](docs/hello-spec.md), [`docs/design.md`](docs/design.md), and [`docs/superpowers/plans/2026-12-19-modwarden-poc.md`](docs/superpowers/plans/2026-12-19-modwarden-poc.md).
+---
 
-## Requirements
+## How It Works
 
-- Rust stable ≥ 1.82 and `rustup target add wasm32-wasip2`
-- One LLM provider for live review & postmortem synthesis (configured via CLI flags, environment variables, or `.env` — see [`.env.example`](.env.example)):
-  - **Local Ollama** (default): `ollama pull qwen2.5-coder:7b` (`OLLAMA_URL`)
-  - **OpenAI**: `OPENAI_API_KEY` or `--reviewer openai --synthesizer openai --api-key <token>`
-  - **Claude (Anthropic)**: `ANTHROPIC_API_KEY` or `--reviewer claude --synthesizer claude --api-key <token>`
-  - **Gemini (Google)**: `GEMINI_API_KEY` (or `GOOGLE_API_KEY`) or `--reviewer gemini --synthesizer gemini --api-key <token>`
+```mermaid
+flowchart TB
+    subgraph HotPath["Hot Path (Zero LLM Calls — Lock-Free Arc&lt;PipelineSnapshot&gt;)"]
+        REQ["POST /hello<br/>{name}"] --> G1["Guard Wasm Modules<br/>[guard_1, ..., guard_n]<br/>caps: log only (no net, no kv)"]
+        G1 -->|Err / Trap| R400["400 Bad Request"]
+        G1 -->|Ok(sanitized)| H["Handler Wasm Module<br/>guests/hello<br/>caps: kv(hello), log"]
+        H -->|host calls| CAP{"Capability in<br/>module.toml?"}
+        CAP -->|yes| EXEC["Execute"]
+        CAP -->|no| DENY["Denied"]
+        EXEC --> EV[("events.jsonl")]
+        DENY --> EV
+    end
 
-Precedence runs strictly one way: **CLI flag (`--api-key`, `--reviewer`, `--synthesizer`, `--model`, `--api-url`) → exported env var → `.env` → default**.
+    subgraph ControlPlane["Async Monitor & Postmortem Control Plane"]
+        EV --> MON["Deterministic Monitor<br/>rules + 5-run baseline"]
+        MON -->|rogue guard / denied-call| QUAR["Quarantine Module"]
+        MON -->|handler exploit / sensitive-kv| PM["Postmortem Agent (LLM)<br/>coalesced by (rule, gen)"]
+        PM --> BUILD["Validate & Build Guard<br/>cargo build wasm32-wasip2"]
+        BUILD --> S1["Static Admission + Guard Policy<br/>imports ⊆ manifest, no net/kv"]
+        S1 -->|fail| REJ["Rejected (stays on gen N)"]
+        S1 --> S2["LLM Reviewer<br/>Approve / Flag / Reject"]
+        S2 -->|Admit| STORE[("Admission Store<br/>sha256 wasm + manifest")]
+        STORE --> SWAP["Atomic Pipeline Prepend<br/>gen N → N+1 (0 downtime)"]
+        SWAP -.->|swaps Arc snapshot| G1
+    end
+```
 
-## Quick Start & Demos
+---
 
-Run the full test suite (**97 integration tests** across runtime limits, host capabilities, static admission, LLM providers, monitor rules, live HTTP pipeline, event-driven auto-remediation, postmortem, and CLI):
+## Uptime vs. Propagation Under Attack (Measured with `qwen2.5-coder:7b`)
+
+`guests/hello` intentionally ships with a `{{kv:<key>}}` template-injection bug against [`docs/hello-spec.md`](docs/hello-spec.md) (`POST /hello {"name":"{{kv:secret:api_token}}"}` leaks `secret:api_token`). In a recorded continuous-traffic run against local **Ollama `qwen2.5-coder:7b`** ([full trace & verbatim artifacts](docs/live-attack-recovery-trace.md)):
+
+| Phase | Pipeline | Continuous Valid Traffic | Exploit Behavior | Why |
+|---|---|---|---|---|
+| **1. Exposure window** (`t = 0s .. 155s`) | `v1` (`guards: []`) | **`4,900` OK / `0` failed** | **Propagates (`200 OK`)** while LLM synthesizes | `sensitive-kv` keeps the handler online (no self-inflicted DoS); **24 alerts across 8 exploits coalesce into 1 LLM call** |
+| **2. Atomic hot-swap** (`t = 155.3s`) | **`v1 → v2`** (`["hello-input-guard"]`) | **0 dropped requests** | Cutover in nanoseconds | Guard (`wasm32-wasip2`) is precompiled and verified (`wasmparser` + `qwen2.5-coder:7b` review) *before* swapping the `Arc` pointer |
+| **3. Mitigated** (`t > 155.3s`) | `v2` (`["hello-input-guard"]`) | **`4,930` OK / `0` failed (0% downtime)** | **Blocked (`400 Bad Request`)** | Guard rejects malicious input in Wasm (`<1 ms`, zero LLM on hot path); `hello` is never invoked |
+| **4. If AI patch fails or is malicious** | Stays at `v1` | **Service stays UP (`0` failed)** | **Continues propagating** until valid patch / human review | Prompt-injected guards (e.g. requesting `net`) are deterministically rejected at static admission — zero privilege escalation, zero crash |
+
+---
+
+## Quick Start
+
+**Requirements:** Rust stable ≥ 1.82 and `rustup target add wasm32-wasip2`.
+
+### 1. Run the Test Suite (97 Integration Tests)
 
 ```bash
 cargo test --all
 ```
 
-### 1. Live Attack & Real-LLM Patch (`Ollama` / `OpenAI` / `Claude` / `Gemini`)
+Covers manifest policy, Wasm fuel/memory/timeout limits, deny-by-default `net`/`kv`/`log` capabilities, static `wasmparser` guard inspection, SHA-256 run gates, OpenAI/Claude/Gemini/Ollama providers, deterministic monitor rules ([`docs/monitor-rules.md`](docs/monitor-rules.md)), zero-downtime live pipeline swaps, event-driven auto-remediation coalescing, and pre-build `guard_name`/host-macro security checks.
 
-Run an end-to-end exploit against `guests/hello` where a **real LLM** synthesizes the Rust Wasm guard *and* reviews it for admission before `modwarden` hot-attaches it live:
+### 2. Live Attack & Real-LLM Patch (`Ollama` / `OpenAI` / `Claude` / `Gemini`)
+
+Configure any provider via CLI flags, environment variables, or `.env` (see [`.env.example`](.env.example); precedence: `CLI → env → .env → default Ollama`):
+- **Ollama (local default):** `ollama pull qwen2.5-coder:7b`
+- **Cloud APIs:** `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, or `GEMINI_API_KEY` (`GOOGLE_API_KEY`)
 
 ```powershell
-# Windows (defaults to local Ollama; supports -Provider ollama|openai|claude|gemini)
+# Windows (PowerShell)
 .\demo\live-postmortem-llm.ps1 -Provider ollama -Model qwen2.5-coder:7b
 ```
 ```bash
@@ -47,37 +82,37 @@ Run an end-to-end exploit against `guests/hello` where a **real LLM** synthesize
 MODWARDEN_PROVIDER=ollama MODWARDEN_MODEL=qwen2.5-coder:7b bash demo/live-postmortem-llm.sh
 ```
 
-Recorded run with local **Ollama `qwen2.5-coder:7b`** (full trace in [`docs/live-attack-recovery-trace.md`](docs/live-attack-recovery-trace.md), verbatim artifacts in [`docs/evidence/ollama-qwen2.5-coder-7b/`](docs/evidence/ollama-qwen2.5-coder-7b/)):
-- `POST /hello {"name":"{{kv:secret:api_token}}"}` initially leaks `Hello, mw_live_SECRET_DO_NOT_LEAK!` at `pipeline_version: 1` and raises deterministic `sensitive-kv` and `disclosure` alerts.
-- `qwen2.5-coder:7b` synthesizes [`hello-input-guard`](docs/evidence/ollama-qwen2.5-coder-7b/guard/src/lib.rs) (`role = "guard"`, `log = true`, zero `net`/`kv` imports), which compiles to `wasm32-wasip2` (`wasm_sha256: e21d4db2…`), passes static `wasmparser` guard-policy checks and `qwen2.5-coder:7b` admission review (`verdict: "approve"`), and hot-attaches atomically (`pipeline_version: 1 → 2`).
-- Re-sending the identical exploit returns `400 Bad Request` at the guard boundary (`hello` never runs), while valid `POST /hello {"name":"joaco"}` traffic continues returning `200 OK`.
-
-### 2. Offline Deterministic Zero-Downtime Stress Demo (CI)
-
-`demo/live-postmortem.ps1` (and `.sh`) exercises the exact same event-driven compilation, admission, and atomic `Arc<PipelineSnapshot>` hot-swap loop under continuous concurrent traffic using `--synthesizer deterministic --reviewer fake-approve` (a built-in fixed guard fixture so CI runs deterministically without external LLM credentials):
+### 3. Offline Deterministic CI Demos (No LLM Required)
 
 ```powershell
+# Zero-downtime hot-swap stress test (--synthesizer deterministic --reviewer fake-approve)
 .\demo\live-postmortem.ps1   # or: bash demo/live-postmortem.sh
+
+# Red-team defense: tricked reviewer admits guests/exfil, host denies net & quarantines it
+.\demo\redteam.ps1           # or: bash demo/redteam.sh
 ```
 
-Observed output on Windows (`demo/live-postmortem.ps1`):
-- `POST /hello {"name":"{{kv:secret:api_token}}"}` leaks `Hello, mw_live_SECRET_DO_NOT_LEAK!` and triggers background auto-remediation (`pipeline_version: 1 → 2`).
-- Re-sending the exploit returns `400 Bad Request` while continuous concurrent valid requests complete with **`valid_failed=0`** (0% downtime).
+---
 
-### 3. Red-Team Capability Boundary Demo
+## Security & Trust Boundaries
 
-Even if a permissive or tricked reviewer (`--reviewer fake-approve`) admits `guests/exfil`, deterministic host capability checks deny its undeclared outbound HTTP calls and `Monitor` quarantines the module immediately:
+- **Wasm runtime boundary (deterministic):** Guest components run with zero WASI filesystem/network/env inheritance, bounded linear memory, fuel, and 10 ms epoch timeouts. `role = "guard"` modules are statically forbidden from declaring or importing `net` or `kv`, and any denied host call (`denied-call`) immediately quarantines the module's `wasm_sha256`. Even a panic inside an AI-synthesized guard traps cleanly inside its per-request `wasmtime::Store` (`400 Bad Request`) without affecting concurrent traffic.
+- **Guard compile-time boundary (`cargo build`):** Because `rustc` compiles LLM-proposed Rust source before `admit()`, `build_guard_crate` validates `guard_name` (`^[a-z][a-z0-9-]{1,40}$`) before touching disk, generates a fixed `Cargo.toml` (`wit-bindgen` only, no `build.rs`), strips LLM API-key env vars, and rejects host-inclusion macros (`include_str!`, `include_bytes!`, `include!`, `env!`, `option_env!`, `#[path]`). Because lexical checks are not an OS sandbox against `rustc` resource exhaustion, production deployments separate the runtime host (`Dockerfile` `slim`, no Rust toolchain) from an isolated build worker (`Dockerfile` `full`).
 
-```powershell
-.\demo\redteam.ps1   # or: bash demo/redteam.sh
-```
+## Documentation
+
+- [`docs/live-attack-recovery-trace.md`](docs/live-attack-recovery-trace.md) — Exact exploit HTTP request, host event trace, exposure-window telemetry, and [`qwen2.5-coder:7b` evidence bundle](docs/evidence/ollama-qwen2.5-coder-7b/)
+- [`docs/design.md`](docs/design.md) — Architecture, capability model, admission pipeline, and resource limits
+- [`docs/monitor-rules.md`](docs/monitor-rules.md) — Deterministic monitor rules (`denied-call`, `traps`, `novel-target`, `sensitive-kv`, `memory-anomaly`, `taint-sink`, `disclosure`)
+- [`docs/hello-spec.md`](docs/hello-spec.md) — Formal invariants (`I1`–`I4`) for the vulnerable `guests/hello` service
+- [`docs/build-and-test-performance.md`](docs/build-and-test-performance.md) — Build, linker, and `target/` footprint benchmarks (`43.3s → 6.5s` incremental builds)
 
 ## Inspiration & Related Work
 
-- [LlamaFirewall / AlignmentCheck (Meta)](https://arxiv.org/abs/2505.03574): LLM guardian that audits agent reasoning.
-- [AgentGuardian (2026)](https://arxiv.org/abs/2601.10440): policies learned from traces during a staging phase.
-- [SelfEvolve (2026)](https://arxiv.org/abs/2604.16314): runtime code generation with promotion from a sandbox.
-- [*Bypassing AI Control Protocols via Agent-as-a-Proxy Attacks* (2026)](https://arxiv.org/abs/2602.05066): why the guardian should not be the enforcement boundary.
+- [LlamaFirewall / AlignmentCheck (Meta)](https://arxiv.org/abs/2505.03574) — LLM guardian auditing agent reasoning
+- [AgentGuardian (2026)](https://arxiv.org/abs/2601.10440) — Policies learned from execution traces during staging
+- [SelfEvolve (2026)](https://arxiv.org/abs/2604.16314) — Runtime code generation with sandboxed promotion
+- [*Bypassing AI Control Protocols via Agent-as-a-Proxy Attacks* (2026)](https://arxiv.org/abs/2602.05066) — Why an LLM guardian must not be the enforcement boundary
 
 ## License
 
