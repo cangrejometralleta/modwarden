@@ -1,10 +1,12 @@
-use crate::admission::admit;
 use crate::admission::review::{AdmissionDecision, Reviewer};
 use crate::admission::store::AdmissionStore;
 use crate::app::service::PipelineHandle;
 use crate::events::Event;
 use crate::monitor::{Alert, Monitor};
-use crate::postmortem::{build_guard_crate, PostmortemContext, PostmortemSynthesizer};
+use crate::postmortem::{
+    admit_verified_guard, build_guard_crate, PostmortemContext, PostmortemSynthesizer,
+    DEFAULT_GUARD_CANARIES,
+};
 use crate::runtime::Runtime;
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -151,14 +153,35 @@ fn apply_live_remediation(
     )?;
 
     let store = AdmissionStore::open(&cfg.state_dir)?;
-    let decision = admit(&guard_dir, reviewer, &store, false)?;
-    if let AdmissionDecision::Admit { .. } = decision {
-        let prepared = runtime.load_admitted(&guard_dir)?;
-        let next_ver = pipeline.prepend_guard(prepared)?;
-        eprintln!(
-            "auto-postmortem attached guard '{}' (pipeline_version={next_ver})",
-            artifact.guard_name
-        );
+    let decision = admit_verified_guard(
+        runtime,
+        &guard_dir,
+        alert.trigger_input.as_deref(),
+        DEFAULT_GUARD_CANARIES,
+        reviewer,
+        &store,
+    )?;
+    match decision {
+        AdmissionDecision::Admit { .. } => {
+            let prepared = runtime.load_admitted(&guard_dir)?;
+            let next_ver = pipeline.prepend_guard(prepared)?;
+            eprintln!(
+                "auto-postmortem attached guard '{}' (pipeline_version={next_ver})",
+                artifact.guard_name
+            );
+        }
+        AdmissionDecision::Reject { reasons } => {
+            eprintln!(
+                "auto-postmortem rejected guard '{}': {reasons:?}",
+                artifact.guard_name
+            );
+        }
+        AdmissionDecision::NeedsHuman { review } => {
+            eprintln!(
+                "auto-postmortem flagged guard '{}' for human review: {:?}",
+                artifact.guard_name, review.risks
+            );
+        }
     }
 
     Ok(())

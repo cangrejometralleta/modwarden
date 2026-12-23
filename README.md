@@ -59,7 +59,7 @@ flowchart TB
 
 **Requirements:** Rust stable ≥ 1.82 and `rustup target add wasm32-wasip2`.
 
-### 1. Run the Test Suite (100 Integration Tests)
+### 1. Run the Test Suite (105 Integration Tests)
 
 ```bash
 cargo test --all
@@ -96,7 +96,7 @@ MODWARDEN_PROVIDER=ollama MODWARDEN_MODEL=qwen2.5-coder:7b bash demo/live-postmo
 
 ## Security & Trust Boundaries
 
-- **Wasm runtime boundary (deterministic):** Guest components run with zero WASI filesystem/network/env inheritance, bounded linear memory, fuel, and 10 ms epoch timeouts. `role = "guard"` modules are statically forbidden from declaring or importing `net` or `kv`, and any denied host call (`denied-call`) immediately quarantines the module's `wasm_sha256`. Even a panic inside an AI-synthesized guard traps cleanly inside its per-request `wasmtime::Store` (`400 Bad Request`) without affecting concurrent traffic.
+- **Prompt-injection & alignment defense (`src/shield.rs` + Wasmtime Behavioral Gate):** Untrusted `trigger_input` and event targets are length-capped (`128 B`), control-escaped, and redacted to deterministic structural summaries whenever injection or delimiter-escape markers (`>>>`, `ignore`, `system:`, newlines) appear, then wrapped in per-call random UUID nonce tags (`<<<UNTRUSTED_TRACE_<nonce> ... <nonce>_UNTRUSTED_TRACE>>>`) with a post-data sandwich reminder. Before any synthesized guard reaches admission or hot-swap, `verify_guard_behavior` executes it in Wasmtime to enforce: **(1) Counterexample rejection** (must return clean `Err` on the triggering exploit — blocks *No-Op* and trapping guards), **(2) Canary survival** (must allow valid identifier canaries — blocks *DoS* guards), and **(3) Input purity** (`Ok(out)` must equal `in` — blocks *Mutator* guards).
 - **Guard compile-time boundary (`cargo build`):** Because `rustc` compiles LLM-proposed Rust source before `admit()`, `build_guard_crate` validates `guard_name` (`^[a-z][a-z0-9-]{1,40}$`) before touching disk, generates a fixed `Cargo.toml` (`wit-bindgen` only, no `build.rs`), strips LLM API-key env vars, and rejects host-inclusion macros (`include_str!`, `include_bytes!`, `include!`, `env!`, `option_env!`, `#[path]`). Because lexical checks are not an OS sandbox against `rustc` resource exhaustion, production deployments separate the runtime host (`Dockerfile` `slim`, no Rust toolchain) from an isolated build worker (`Dockerfile` `full`).
 
 ## Documentation
