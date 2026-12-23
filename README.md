@@ -59,7 +59,7 @@ flowchart TB
 
 **Requirements:** Rust stable ≥ 1.82 and `rustup target add wasm32-wasip2`.
 
-### 1. Run the Test Suite (97 Integration Tests)
+### 1. Run the Test Suite (100 Integration Tests)
 
 ```bash
 cargo test --all

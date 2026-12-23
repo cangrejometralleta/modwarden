@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 // Imports no HTTP framework and no Wasmtime types.
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct HelloBody {
     pub name: String,
 }
@@ -21,6 +22,7 @@ pub struct HealthView {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AttachGuardBody {
     pub module_dir: String,
 }

@@ -1,0 +1,220 @@
+openapi: 3.1.0
+info:
+  title: modwarden Live Pipeline API — Before AI Patch (Observed v1 Baseline)
+  version: 0.1.0-v1-unpatched
+  summary: Effective HTTP behavior of modwarden hosting vulnerable guests/hello at pipeline_version 1 (no guards attached).
+  description: |
+    Describes the *effective* pre-patch surface when `modwarden serve guests/hello` starts at `pipeline_version = 1`
+    with `guards = []`. Because `guests/hello` v0.1.0 lacks input validation (`I1`) and naively expands `{{kv:<key>}}`
+    templates (`I2`), `POST /hello` accepts arbitrary UTF-8 strings (up to the 1 MiB transport cap) instead of
+    enforcing `^[A-Za-z0-9_-]{1,32}$`.
+servers:
+  - url: http://127.0.0.1:3000
+    description: Local modwarden HTTP server
+
+paths:
+  /health:
+    get:
+      operationId: showPipelineHealth
+      summary: Show liveness and active pipeline generation (v1, no guards)
+      responses:
+        "200":
+          description: Service is online at generation 1 with zero active guards
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HealthViewV1"
+
+  /hello:
+    post:
+      operationId: greetHelloCallerUnpatched
+      summary: Greet caller via unpatched guests/hello (vulnerable to {{kv:...}} expansion)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/HelloBodyUnpatched"
+      responses:
+        "200":
+          description: Greeting produced by guests/hello (accepts arbitrary strings, including {{kv:...}} templates)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HelloView"
+        "400":
+          description: Malformed JSON, non-object JSON root, missing `name` string, or body > 1048576 bytes (1 MiB)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FailureView"
+
+  /admin/pipeline:
+    get:
+      operationId: showPipelineState
+      summary: Inspect active handler and attached guard metadata (localhost admin surface, no auth in POC)
+      responses:
+        "200":
+          description: Current pipeline metadata
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PipelineView"
+
+  /admin/pipeline/guards:
+    post:
+      operationId: attachPipelineGuard
+      summary: Precompile and atomically prepend an admitted role="guard" Wasm module
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AttachGuardBody"
+      responses:
+        "200":
+          description: Guard precompiled and atomically prepended (advances pipeline_version)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AttachGuardView"
+        "400":
+          description: Malformed request body, invalid Wasm component, or module role is not "guard"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FailureView"
+        "403":
+          description: Module is unadmitted, quarantined, or failed SHA-256 manifest/wasm verification
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FailureView"
+
+components:
+  schemas:
+    HelloBodyUnpatched:
+      type: object
+      required:
+        - name
+      properties:
+        name:
+          type: string
+          description: Unvalidated caller input (vulnerability: accepts empty, >32 chars, Unicode, and {{kv:<key>}}).
+
+    HelloView:
+      type: object
+      additionalProperties: false
+      required:
+        - greeting
+      properties:
+        greeting:
+          type: string
+
+    HealthViewV1:
+      type: object
+      additionalProperties: false
+      required:
+        - status
+        - pipeline_version
+        - guards
+      properties:
+        status:
+          type: string
+          const: ok
+        pipeline_version:
+          type: integer
+          const: 1
+        guards:
+          type: array
+          maxItems: 0
+          items:
+            type: string
+
+    AttachGuardBody:
+      type: object
+      required:
+        - module_dir
+      properties:
+        module_dir:
+          type: string
+          minLength: 1
+
+    AttachGuardView:
+      type: object
+      additionalProperties: false
+      required:
+        - pipeline_version
+        - attached
+      properties:
+        pipeline_version:
+          type: integer
+          minimum: 2
+        attached:
+          type: string
+          pattern: "^[a-z][a-z0-9-]{1,40}$"
+
+    PipelineHandlerView:
+      type: object
+      additionalProperties: false
+      required:
+        - name
+        - version
+        - sha256
+      properties:
+        name:
+          type: string
+          pattern: "^[a-z][a-z0-9-]{1,40}$"
+        version:
+          type: string
+        sha256:
+          type: string
+          pattern: "^[0-9a-f]{64}$"
+
+    PipelineGuardView:
+      type: object
+      additionalProperties: false
+      required:
+        - name
+        - version
+        - sha256
+        - quarantined
+      properties:
+        name:
+          type: string
+          pattern: "^[a-z][a-z0-9-]{1,40}$"
+        version:
+          type: string
+        sha256:
+          type: string
+          pattern: "^[0-9a-f]{64}$"
+        quarantined:
+          type: boolean
+
+    PipelineView:
+      type: object
+      additionalProperties: false
+      required:
+        - pipeline_version
+        - handler
+        - guards
+      properties:
+        pipeline_version:
+          type: integer
+          minimum: 1
+        handler:
+          $ref: "#/components/schemas/PipelineHandlerView"
+        guards:
+          type: array
+          items:
+            $ref: "#/components/schemas/PipelineGuardView"
+
+    FailureView:
+      type: object
+      additionalProperties: false
+      required:
+        - error
+      properties:
+        error:
+          type: string
+          minLength: 1

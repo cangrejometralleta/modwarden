@@ -11,7 +11,7 @@ use crate::transport::{Libretto, Request as TransportRequest, Response as Transp
 use crate::wire::FailureView;
 use axum::body::{to_bytes, Body};
 use axum::extract::DefaultBodyLimit;
-use axum::http::{Request as HttpRequest, StatusCode};
+use axum::http::{header, HeaderName, Request as HttpRequest, StatusCode};
 use axum::{Json, Router};
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -48,10 +48,12 @@ pub fn serve_libretto(libretto: Libretto) -> Router {
         .layer(DefaultBodyLimit::disable())
 }
 
+const NOSNIFF_HEADER: [(HeaderName, &str); 1] = [(header::X_CONTENT_TYPE_OPTIONS, "nosniff")];
+
 async fn handle_http_request(
     libretto: Arc<Libretto>,
     req: HttpRequest<Body>,
-) -> (StatusCode, Json<Value>) {
+) -> (StatusCode, [(HeaderName, &'static str); 1], Json<Value>) {
     let method = req.method().as_str().to_string();
     let path = req.uri().path().to_string();
     let body = read_bounded_bytes(req.into_body()).await;
@@ -63,10 +65,11 @@ async fn handle_http_request(
     match dispatched {
         Ok(resp) => {
             let code = StatusCode::from_u16(resp.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-            (code, Json(resp.body))
+            (code, NOSNIFF_HEADER, Json(resp.body))
         }
         Err(_) => (
             StatusCode::from_u16(STATUS_INTERNAL_ERROR).unwrap(),
+            NOSNIFF_HEADER,
             Json(json!(FailureView {
                 error: INTERNAL_REASON.to_string(),
             })),

@@ -286,3 +286,76 @@ async fn malformed_json_and_array_root_return_400_json_error() {
         assert!(parsed.get("error").and_then(|v| v.as_str()).is_some());
     }
 }
+
+#[tokio::test]
+async fn unknown_fields_are_rejected_and_responses_include_nosniff_header() {
+    let state_dir = TempDir::new().unwrap();
+    let mod_tmp = TempDir::new().unwrap();
+    seed_demo_hello_kv(state_dir.path()).unwrap();
+
+    let hello_dir = stage_built_guest("hello", "hello", &mod_tmp, "hello");
+    let store = AdmissionStore::open(state_dir.path()).unwrap();
+    admit(&hello_dir, &FakeReviewer(Verdict::Approve), &store, false).unwrap();
+
+    let (base_url, _) = start_test_server(&state_dir, &hello_dir).await;
+
+    // 1. Happy GET /health includes X-Content-Type-Options: nosniff
+    let health_nosniff = tokio::task::spawn_blocking({
+        let url = format!("{base_url}/health");
+        move || {
+            let resp = ureq::get(&url).call().unwrap();
+            resp.header("x-content-type-options").map(str::to_string)
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(health_nosniff.as_deref(), Some("nosniff"));
+
+    // 2. Extra field on POST /hello -> 400 FailureView + nosniff
+    let (hello_status, hello_nosniff, hello_body) = tokio::task::spawn_blocking({
+        let url = format!("{base_url}/hello");
+        move || match ureq::post(&url)
+            .set("Content-Type", "application/json")
+            .send_string(r#"{"name":"joaco","unexpected":1}"#)
+        {
+            Ok(r) => (
+                r.status(),
+                r.header("x-content-type-options").map(str::to_string),
+                r.into_string().unwrap(),
+            ),
+            Err(ureq::Error::Status(s, r)) => (
+                s,
+                r.header("x-content-type-options").map(str::to_string),
+                r.into_string().unwrap(),
+            ),
+            Err(e) => panic!("unexpected transport error: {e}"),
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(hello_status, 400);
+    assert_eq!(hello_nosniff.as_deref(), Some("nosniff"));
+    assert!(hello_body.contains("unknown field"));
+
+    // 3. Extra field on POST /admin/pipeline/guards -> 400 FailureView mentioning unknown field
+    let (admin_status, admin_body) = tokio::task::spawn_blocking({
+        let url = format!("{base_url}/admin/pipeline/guards");
+        let payload = serde_json::json!({
+            "module_dir": hello_dir,
+            "extra": true
+        })
+        .to_string();
+        move || match ureq::post(&url)
+            .set("Content-Type", "application/json")
+            .send_string(&payload)
+        {
+            Ok(r) => (r.status(), r.into_string().unwrap()),
+            Err(ureq::Error::Status(s, r)) => (s, r.into_string().unwrap()),
+            Err(e) => panic!("unexpected transport error: {e}"),
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(admin_status, 400);
+    assert!(admin_body.contains("unknown field"));
+}

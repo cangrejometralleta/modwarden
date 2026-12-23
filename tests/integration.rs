@@ -10,6 +10,8 @@ mod auto_remediation;
 mod caps;
 #[path = "integration/cli.rs"]
 mod cli;
+#[path = "integration/contract_fuzz.rs"]
+mod contract_fuzz;
 #[path = "integration/detectors.rs"]
 mod detectors;
 #[path = "integration/guests_build.rs"]

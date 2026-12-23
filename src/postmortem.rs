@@ -71,7 +71,10 @@ struct Component;
 impl Guest for Component {
     fn run(input: String) -> Result<String, String> {
         // validate `input` against the violated spec invariant;
-        // return Err(\"...\".to_string()) to reject with 400, or Ok(input) to pass.
+        // for ASCII-only grammars (e.g. ^[A-Za-z0-9_-]{1,32}$), check `input.as_bytes()` with
+        // `b.is_ascii_alphanumeric()` (NEVER Unicode `char::is_alphanumeric()`, which accepts non-ASCII).
+        // Return `Err(\"...\".to_string())` directly to reject with 400 (NEVER call `.unwrap()` or `panic!`),
+        // or `Ok(input)` to pass.
     }
 }
 
