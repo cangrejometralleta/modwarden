@@ -361,3 +361,87 @@ fn build_guard_crate_rejects_compile_time_host_macros_before_touching_disk() {
         );
     }
 }
+
+#[tokio::test]
+async fn promoted_ollama_hello_input_guard_blocks_kv_exploit_and_allows_valid_names() {
+    let state_dir = TempDir::new().unwrap();
+    let mod_tmp = TempDir::new().unwrap();
+    seed_demo_hello_kv(state_dir.path()).unwrap();
+
+    let hello_dir = stage_hello(&mod_tmp);
+    let guard_dir = mod_tmp.path().join("hello-input-guard");
+    std::fs::create_dir_all(guard_dir.join("src")).unwrap();
+    std::fs::write(
+        guard_dir.join("module.wasm"),
+        common::guest_wasm("hello-input-guard"),
+    )
+    .unwrap();
+    std::fs::copy(
+        common::guest_dir("hello-input-guard").join("module.toml"),
+        guard_dir.join("module.toml"),
+    )
+    .unwrap();
+    std::fs::copy(
+        common::guest_dir("hello-input-guard").join("src").join("lib.rs"),
+        guard_dir.join("src").join("lib.rs"),
+    )
+    .unwrap();
+
+    let store = AdmissionStore::open(state_dir.path()).unwrap();
+    assert!(matches!(
+        admit(&hello_dir, &FakeReviewer(Verdict::Approve), &store, false).unwrap(),
+        AdmissionDecision::Admit { .. }
+    ));
+    assert!(matches!(
+        admit(&guard_dir, &FakeReviewer(Verdict::Approve), &store, false).unwrap(),
+        AdmissionDecision::Admit { .. }
+    ));
+
+    let base_url = start_server(&state_dir, &hello_dir).await;
+
+    // Hot-attach the Ollama-synthesized guard (pipeline_version: 1 -> 2)
+    let attach_resp: serde_json::Value = tokio::task::spawn_blocking({
+        let url = format!("{base_url}/admin/pipeline/guards");
+        let body = serde_json::json!({ "module_dir": guard_dir }).to_string();
+        move || {
+            let r = ureq::post(&url)
+                .set("Content-Type", "application/json")
+                .send_string(&body)
+                .unwrap();
+            serde_json::from_str(&r.into_string().unwrap()).unwrap()
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(attach_resp["pipeline_version"], 2);
+    assert_eq!(attach_resp["attached"], "hello-input-guard");
+
+    // Exploit payload is blocked with 400 Bad Request before reaching hello
+    let blocked = tokio::task::spawn_blocking({
+        let url = format!("{base_url}/hello");
+        move || {
+            ureq::post(&url)
+                .set("Content-Type", "application/json")
+                .send_string(r#"{"name":"{{kv:secret:api_token}}"}"#)
+                .unwrap_err()
+        }
+    })
+    .await
+    .unwrap();
+    assert!(matches!(blocked, ureq::Error::Status(400, _)));
+
+    // Valid caller continues receiving 200 OK
+    let valid: serde_json::Value = tokio::task::spawn_blocking({
+        let url = format!("{base_url}/hello");
+        move || {
+            let r = ureq::post(&url)
+                .set("Content-Type", "application/json")
+                .send_string(r#"{"name":"joaco"}"#)
+                .unwrap();
+            serde_json::from_str(&r.into_string().unwrap()).unwrap()
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(valid["greeting"], "Hello, Joaco!");
+}

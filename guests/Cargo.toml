@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "_template",
     "hello",
+    "hello-input-guard",
     "fetcher",
     "exfil",
     "spin",

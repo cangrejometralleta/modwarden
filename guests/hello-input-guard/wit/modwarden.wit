@@ -1,0 +1,21 @@
+package modwarden:host@0.1.0;
+
+interface net {
+    http-get: func(url: string) -> result<string, string>;
+}
+
+interface kv {
+    get: func(key: string) -> option<string>;
+    set: func(key: string, value: string) -> result<_, string>;
+}
+
+interface log {
+    write: func(msg: string);
+}
+
+world module {
+    import net;
+    import kv;
+    import log;
+    export run: func(input: string) -> result<string, string>;
+}
