@@ -14,5 +14,6 @@ pub mod remediation;
 pub mod runtime;
 pub mod server;
 pub mod settings;
+pub mod shield;
 pub mod transport;
 pub mod wire;
