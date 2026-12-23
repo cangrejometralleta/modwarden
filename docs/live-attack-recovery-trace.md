@@ -11,6 +11,7 @@ All verbatim artifacts from this run are preserved in [`docs/evidence/ollama-qwe
 - [`events.jsonl`](evidence/ollama-qwen2.5-coder-7b/events.jsonl) — complete host-boundary event trace across pre-patch and post-patch requests
 - [`admission-guard.json`](evidence/ollama-qwen2.5-coder-7b/admission-guard.json) — SHA-256-bound admission record approved after static `wasmparser` verification + `qwen2.5-coder:7b` review
 - [`continuous-load-timeline.jsonl`](evidence/ollama-qwen2.5-coder-7b/continuous-load-timeline.jsonl) — continuous-traffic telemetry (`valid_ok = 4,930`, `valid_failed = 0`) + periodic exploit probes measuring the `v1` propagation window and `v2` cutover
+- **Promoted workspace branch (`main...demo/llm-hotpatch-hello-input-guard`):** [`compare/main...demo/llm-hotpatch-hello-input-guard`](https://github.com/cangrejometralleta/modwarden/compare/main...demo/llm-hotpatch-hello-input-guard) — shows the same `qwen2.5-coder:7b` guard promoted as a compilable `guests/hello-input-guard` crate in two commits (`18106d9` incident snapshot → `d4b0b30` Wasm guard crate + end-to-end integration test), keeping `main` unpatched at `v1` so the live demo remains reproducible from scratch
 
 ---
 

@@ -44,7 +44,7 @@ flowchart TB
 
 ## Uptime vs. Propagation Under Attack (Measured with `qwen2.5-coder:7b`)
 
-`guests/hello` intentionally ships with a `{{kv:<key>}}` template-injection bug against [`docs/hello-spec.md`](docs/hello-spec.md) (`POST /hello {"name":"{{kv:secret:api_token}}"}` leaks `secret:api_token`). In a recorded continuous-traffic run against local **Ollama `qwen2.5-coder:7b`** ([full trace & verbatim artifacts](docs/live-attack-recovery-trace.md)):
+`guests/hello` intentionally ships with a `{{kv:<key>}}` template-injection bug against [`docs/hello-spec.md`](docs/hello-spec.md) (`POST /hello {"name":"{{kv:secret:api_token}}"}` leaks `secret:api_token`). In a recorded continuous-traffic run against local **Ollama `qwen2.5-coder:7b`** ([full trace & verbatim artifacts](docs/live-attack-recovery-trace.md) · [promoted `guests/hello-input-guard` branch diff](https://github.com/cangrejometralleta/modwarden/compare/main...demo/llm-hotpatch-hello-input-guard)):
 
 | Phase | Pipeline | Continuous Valid Traffic | Exploit Behavior | Why |
 |---|---|---|---|---|
