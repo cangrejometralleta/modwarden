@@ -8,7 +8,7 @@ use modwarden::monitor::{read_alerts, Monitor, DEFAULT_BASELINE_RUNS};
 use modwarden::runtime::caps::seed_demo_hello_kv;
 use modwarden::runtime::{Runtime, RuntimeConfig};
 use modwarden::server::{router, PipelineHandle, ServerState};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use tempfile::TempDir;
@@ -41,7 +41,7 @@ fn stage_built_guest(guest_name: &str, crate_name: &str, dest: &TempDir, dir_nam
 
 async fn start_test_server(
     state_dir: &TempDir,
-    handler_dir: &PathBuf,
+    handler_dir: &Path,
 ) -> (String, Arc<ServerState>) {
     let rt = Arc::new(
         Runtime::new(RuntimeConfig {

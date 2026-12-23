@@ -174,7 +174,7 @@ fn triage_failure_does_not_unquarantine() {
         "http://evil.example",
         CallDecision::Denied,
     );
-    let alerts = mon.observe_run("exfil", ModuleRole::Handler, sha, None, &[ev.clone()]);
+    let alerts = mon.observe_run("exfil", ModuleRole::Handler, sha, None, std::slice::from_ref(&ev));
     write_triage(dir.path(), &FailingTriage, &alerts[0], &[ev]);
     assert!(store.is_quarantined(sha));
 }

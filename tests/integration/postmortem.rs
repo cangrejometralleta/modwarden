@@ -12,7 +12,7 @@ use modwarden::postmortem::{
 use modwarden::runtime::caps::seed_demo_hello_kv;
 use modwarden::runtime::{Runtime, RuntimeConfig};
 use modwarden::server::{router, PipelineHandle, ServerState};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use tempfile::TempDir;
@@ -42,7 +42,7 @@ fn stage_hello(dest: &TempDir) -> PathBuf {
     dir
 }
 
-async fn start_server(state_dir: &TempDir, handler_dir: &PathBuf) -> String {
+async fn start_server(state_dir: &TempDir, handler_dir: &Path) -> String {
     let rt = Arc::new(
         Runtime::new(RuntimeConfig {
             state_dir: state_dir.path().to_path_buf(),
@@ -204,7 +204,7 @@ async fn prompt_injected_postmortem_guard_with_net_is_rejected_by_admission() {
     let base_url = start_server(&state_dir, &hello_dir).await;
 
     // Trigger sensitive-kv alert
-    let _ = tokio::task::spawn_blocking({
+    tokio::task::spawn_blocking({
         let url = format!("{base_url}/hello");
         move || {
             ureq::post(&url)

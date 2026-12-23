@@ -13,7 +13,7 @@ use modwarden::remediation::{attach_auto_remediation, RemediationConfig, Remedia
 use modwarden::runtime::caps::seed_demo_hello_kv;
 use modwarden::runtime::{Runtime, RuntimeConfig};
 use modwarden::server::{router, PipelineHandle, ServerState};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -72,7 +72,7 @@ fn stage_hello(dest: &TempDir) -> PathBuf {
 async fn start_auto_server(
     state_dir: &TempDir,
     guards_dir: &TempDir,
-    handler_dir: &PathBuf,
+    handler_dir: &Path,
     synthesizer: Arc<dyn PostmortemSynthesizer>,
 ) -> (String, RemediationController) {
     let rt = Arc::new(
@@ -94,7 +94,7 @@ async fn start_auto_server(
     let controller = attach_auto_remediation(
         RemediationConfig {
             state_dir: state_dir.path().to_path_buf(),
-            handler_dir: handler_dir.clone(),
+            handler_dir: handler_dir.to_path_buf(),
             spec_path: root.join("docs").join("hello-spec.md"),
             wit_dir: root.join("wit"),
             guards_dir: guards_dir.path().to_path_buf(),
