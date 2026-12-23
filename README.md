@@ -15,28 +15,28 @@ Putting an LLM in front of every HTTP request is slow and vulnerable to prompt i
 
 ```mermaid
 flowchart TB
-    subgraph HotPath["Hot Path (Zero LLM Calls — Lock-Free Arc&lt;PipelineSnapshot&gt;)"]
-        REQ["POST /hello<br/>{name}"] --> G1["Guard Wasm Modules<br/>[guard_1, ..., guard_n]<br/>caps: log only (no net, no kv)"]
-        G1 -->|Err / Trap| R400["400 Bad Request"]
-        G1 -->|Ok(sanitized)| H["Handler Wasm Module<br/>guests/hello<br/>caps: kv(hello), log"]
-        H -->|host calls| CAP{"Capability in<br/>module.toml?"}
-        CAP -->|yes| EXEC["Execute"]
-        CAP -->|no| DENY["Denied"]
+    subgraph HotPath["Hot Path — Zero LLM Calls, Lock-Free Arc PipelineSnapshot"]
+        REQ["POST /hello (JSON name)"] --> G1["Guard Wasm Modules: log only, no net, no kv"]
+        G1 -->|"Err or Trap"| R400["400 Bad Request"]
+        G1 -->|"Ok (sanitized)"| H["Handler Wasm Module: guests/hello — kv(hello), log"]
+        H -->|"host calls"| CAP{"Capability in module.toml?"}
+        CAP -->|"yes"| EXEC["Execute"]
+        CAP -->|"no"| DENY["Denied"]
         EXEC --> EV[("events.jsonl")]
         DENY --> EV
     end
 
-    subgraph ControlPlane["Async Monitor & Postmortem Control Plane"]
-        EV --> MON["Deterministic Monitor<br/>rules + 5-run baseline"]
-        MON -->|rogue guard / denied-call| QUAR["Quarantine Module"]
-        MON -->|handler exploit / sensitive-kv| PM["Postmortem Agent (LLM)<br/>coalesced by (rule, gen)"]
-        PM --> BUILD["Validate & Build Guard<br/>cargo build wasm32-wasip2"]
-        BUILD --> S1["Static Admission + Guard Policy<br/>imports ⊆ manifest, no net/kv"]
-        S1 -->|fail| REJ["Rejected (stays on gen N)"]
-        S1 --> S2["LLM Reviewer<br/>Approve / Flag / Reject"]
-        S2 -->|Admit| STORE[("Admission Store<br/>sha256 wasm + manifest")]
-        STORE --> SWAP["Atomic Pipeline Prepend<br/>gen N → N+1 (0 downtime)"]
-        SWAP -.->|swaps Arc snapshot| G1
+    subgraph ControlPlane["Async Monitor and Postmortem Control Plane"]
+        EV --> MON["Deterministic Monitor: rules + 5-run baseline"]
+        MON -->|"rogue guard / denied-call"| QUAR["Quarantine Module"]
+        MON -->|"handler exploit / sensitive-kv"| PM["Postmortem Agent (LLM) — coalesced by (rule, gen)"]
+        PM --> BUILD["Validate and Build Guard: cargo build wasm32-wasip2"]
+        BUILD --> S1["Static Admission + Guard Policy: imports subset of manifest, no net/kv"]
+        S1 -->|"fail"| REJ["Rejected (stays on gen N)"]
+        S1 -->|"pass"| S2["LLM Reviewer: Approve / Flag / Reject"]
+        S2 -->|"Admit"| STORE[("Admission Store: sha256 wasm + manifest")]
+        STORE --> SWAP["Atomic Pipeline Prepend: gen N to N+1 (0 downtime)"]
+        SWAP -.->|"swaps Arc snapshot"| G1
     end
 ```
 

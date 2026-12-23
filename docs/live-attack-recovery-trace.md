@@ -49,38 +49,38 @@ modwarden --state <state_dir> serve guests/hello \
 ```mermaid
 sequenceDiagram
     participant Client
-    participant Server as PipelineService (Arc<PipelineSnapshot>)
+    participant Server as PipelineService (Arc PipelineSnapshot)
     participant Guard as hello-input-guard.wasm (gen 2)
     participant Hello as hello.wasm (handler)
     participant Host as Wasmtime Host + Monitor
     participant Worker as RemediationController
     participant LLM as Ollama (qwen2.5-coder:7b)
 
-    Note over Server,Hello: Generation 1 — guards: [], handler: hello
-    Client->>Server: POST /hello {"name":"{{kv:secret:api_token}}"}
-    Server->>Hello: run("{{kv:secret:api_token}}")
+    Note over Server,Hello: Generation 1 - guards empty, handler hello
+    Client->>Server: POST /hello name = kv secret:api_token
+    Server->>Hello: run(kv secret:api_token)
     Hello->>Host: kv.get("secret:api_token")
-    Host-->>Hello: Some("mw_live_SECRET_DO_NOT_LEAK") [records SensitiveRead + CapCall]
+    Host-->>Hello: Some("mw_live_SECRET_DO_NOT_LEAK") [SensitiveRead + CapCall]
     Hello-->>Server: Ok("Hello, mw_live_SECRET_DO_NOT_LEAK!")
-    Server->>Host: Monitor::observe(...)
+    Server->>Host: Monitor.observe(...)
     Host->>Worker: Alert sensitive-kv (PostmortemRemediation) + Alert disclosure (None)
-    Server-->>Client: 200 OK {"greeting":"Hello, mw_live_SECRET_DO_NOT_LEAK!"}
+    Server-->>Client: 200 OK (secret leaked in v1)
 
-    Note over Worker,LLM: Async Control Plane (zero request blocking, coalesced by ("sensitive-kv", 1))
+    Note over Worker,LLM: Async Control Plane - zero request blocking, coalesced by (sensitive-kv, 1)
     Worker->>LLM: Synthesize report + zero-cap Rust guard from spec + WIT + source + trace
     LLM-->>Worker: PostmortemArtifact (hello-input-guard)
-    Worker->>Worker: cargo build --release --target wasm32-wasip2 (wasm_sha256 = e21d4db2...)
+    Worker->>Worker: cargo build --release --target wasm32-wasip2 (sha256 = e21d4db2...)
     Worker->>Worker: wasmparser static guard check (no net, no kv) -> PASS
     Worker->>LLM: Review manifest + imports + source
-    LLM-->>Worker: {"verdict":"approve","risks":[]}
-    Worker->>Server: Precompile Component & atomic swap Arc<PipelineSnapshot> (gen 1 -> gen 2)
+    LLM-->>Worker: approve (risks empty)
+    Worker->>Server: Precompile Component and atomic swap Arc PipelineSnapshot (gen 1 to gen 2)
 
-    Note over Server,Hello: Generation 2 — guards: [hello-input-guard], handler: hello
-    Client->>Server: POST /hello {"name":"{{kv:secret:api_token}}"}
-    Server->>Guard: run("{{kv:secret:api_token}}")
-    Guard-->>Server: Err("invalid name: name must be a non-empty ASCII identifier...")
+    Note over Server,Hello: Generation 2 - guards [hello-input-guard], handler hello
+    Client->>Server: POST /hello name = kv secret:api_token
+    Server->>Guard: run(kv secret:api_token)
+    Guard-->>Server: Err("invalid name: must match ASCII identifier...")
     Note over Hello: hello.wasm is NEVER invoked
-    Server-->>Client: 400 Bad Request {"error":"invalid name: ..."}
+    Server-->>Client: 400 Bad Request (FailureView error)
 ```
 
 ---
