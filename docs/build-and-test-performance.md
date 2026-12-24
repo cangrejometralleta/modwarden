@@ -4,8 +4,8 @@ Measured on `main` (`x86_64-pc-windows-msvc`, `rustc 1.100.1`, `cargo 1.100.1`, 
 
 ## 1. Executive Summary
 
-- **Test suite status:** All **95 integration tests** pass (`0` failures; `src/lib.rs`, `src/main.rs`, and doc-tests each contain `0` tests).
-- **Applied optimizations & measured before/after impact:**
+- **Test suite status:** All **105 integration tests** pass (`0` failures; **95** at the time of the initial benchmark below, plus **10** security/fuzzing tests added in `2f1bb46`..`0803664`; `src/lib.rs`, `src/main.rs`, and doc-tests each contain `0` tests).
+- **Applied optimizations & measured before/after impact (95-test baseline):**
 
 | Metric | Before | After | Improvement |
 |---|---:|---:|---|
@@ -92,7 +92,10 @@ Per-suite execution time inside `cargo test --all`:
 | `target/wasm32-wasip2/` | **0.02 GB** | Guest Wasm builds |
 
 **Why it ballooned without a test cleanup bug in `target/`:**
-Cargo **never deletes previous `-C metadata=<hash>` artifacts** automatically when `Cargo.toml` dependencies, `[profile.*]` settings (e.g. commit `12e2e8e` switching `debug = "line-tables-only"`), features, or environment flags change. In a typical single-binary crate, stale hashes cost tens of megabytes; here, **18 binaries linking `wasmtime`** multiplied every metadata-hash change into **2.3 GB to 4.5 GB** of new `.exe`/`.pdb`/`.rlib` outputs while keeping every older generation on disk.
+Cargo **never deletes previous `-C metadata=<hash>` artifacts** in `target/` automatically when `Cargo.toml` dependencies, `[profile.*]` settings (e.g. commit `12e2e8e` switching `debug = "line-tables-only"`), features, or environment flags change:
+- Per Cargo's `[cache]` reference (`doc/book/src/reference/config.md`), Cargo's automatic garbage collection **only cleans the global cache in `~/.cargo`** (registry indexes and downloaded crate sources after 1–3 months); tracking and auto-cleaning local build artifacts is not yet implemented upstream ([`rust-lang/cargo#13136`](https://github.com/rust-lang/cargo/issues/13136), with only manual unstable `-Z gc` available).
+- Per Cargo's *Build cache* reference (`doc/book/src/reference/build-cache.md`), **Cargo 1.100.0** changed the internal `build-dir` layout ([`rust-lang/cargo#15010`](https://github.com/rust-lang/cargo/issues/15010)), placing intermediate per-metadata artifacts under `<build-dir>/debug/build/<crate>/<hash>/` rather than the pre-1.100 `target/debug/deps/` layout.
+- In a typical single-binary crate, stale hashes cost tens of megabytes; here, **18 binaries linking `wasmtime`** multiplied every metadata-hash change into **2.3 GB to 4.5 GB** of new `.exe`/`.pdb`/`.rlib` outputs while keeping every older generation on disk.
 
 ### 4.2 Actual Artifact Leak Found in `guests/target/` (`build_guard_crate`)
 
@@ -124,3 +127,22 @@ However, there **is** an unbounded artifact leak inside `guests/target/`:
    - Extracting pure deterministic crates (`manifest`, `events`, `detectors`, `monitor`, `admission::inspect`, `admission::store`, `wire`, `faults`) out of the `wasmtime`/`axum` host crate ensures edits and tests in monitor/policy code compile and run in **~1–2s** with ~20 MB binaries instead of ~250 MB Wasmtime binaries.
 5. **Stop `guests/target` guard accumulation:**
    - Give synthesized guard `Cargo.toml` a constant package name (or per-test isolated copy/cleanup) so `guests/target` stays bounded across unlimited postmortem runs.
+
+---
+
+## 6. Context7 Cross-Check (Cargo 1.100 & Wasmtime 51 Docs)
+
+Cross-checking this report and the current configuration against upstream documentation via Context7 (`/rust-lang/cargo`, `/websites/doc_rust-lang_cargo`, `/bytecodealliance/wasmtime`, `/websites/rs_wasmtime`):
+
+1. **Confirmed upstream recommendations:**
+   - **Dev debug profile (`Cargo.toml`):** Matches Cargo's *Build Performance Guide* verbatim (`[profile.dev] debug = "line-tables-only"` + `[profile.dev.package."*"] debug = false`). Cargo also suggests an optional `[profile.debugging]` (`inherits = "dev"`, `debug = true`) so opting into full symbols via `--profile debugging` never mutates `[profile.dev]` metadata hashes.
+   - **Single integration test harness (`tests/integration.rs`):** Matches Cargo's `cargo-targets` reference verbatim; Cargo also notes `CARGO_BIN_EXE_<name>` forces `[[bin]] modwarden` to build alongside integration tests, explaining why warm incremental test builds link exactly 2 binaries (`modwarden` + `integration`).
+   - **Scoped Windows LLD linker (`.cargo/config.toml`):** Scoping `linker = "rust-lld.exe"` to `[target.x86_64-pc-windows-msvc]` aligns with Cargo's linker guidance (`x86_64-unknown-linux-gnu` already uses a fast linker path by default).
+   - **No automatic `target/` GC (`cargo#13136`) & Cargo 1.100 `build-dir` layout (`cargo#15010`):** Confirmed in Cargo's official book (§4.1 above).
+2. **Additional runtime & test optimization surfaced by Wasmtime 51 docs (`Linker` + `InstancePre` / `ModulePre`, applied in `src/runtime/mod.rs`):**
+   - Wasmtime's *Fast Instantiation* guide (`docs/examples-fast-instantiation.md`) and `wasmtime::component::bindgen!` docs recommend populating `Linker<T>` **once** per `Engine` and pre-resolving imports/exports ahead of time via `Linker::instantiate_pre(&component)` wrapped in `ModulePre::new(instance_pre)`.
+   - Previously, `PreparedModule` cached only the compiled `Component`, while `Runtime::execute_prepared_with_id` rebuilt `Linker::new(&self.engine)`, registered all WASI Preview 2 sync host functions (`wasmtime_wasi::p2::add_to_linker_sync`), registered `Module::add_to_linker`, and re-ran WIT import type-checking and export lookup (`Module::instantiate`) **on every single request and every guard/handler hop**.
+   - **Applied fix & measured delta:** `Runtime::new` now builds `Linker<HostState>` once (`build_host_linker`) and `Runtime::compile` caches `ModulePre<HostState>` (`prepare_module_pre`) on `PreparedModule` so each request only runs `module.module_pre.instantiate(&mut store)`. Across the full 105-test suite (dominated by `cargo build --target wasm32-wasip2` subprocesses in postmortem/prompt-injection tests), warm `libtest` wall time dropped from **`15.93s` to `14.33s` (`-1.60s`, ~10% faster)** while removing all per-request linker allocation and WIT type-checking from the HTTP hot path.
+3. **Wasmtime Cargo feature trade-offs (`docs/examples-minimal.md` & `docs/examples-fast-instantiation.md`):**
+   - `parallel-compilation` is the sole dependency pulling `rayon` (`rayon` + `rayon-core` + `crossbeam-*`) into `Cargo.lock`; because `modwarden`'s guest components are small single-entrypoint Wasm binaries (`~12–80 KB`), `parallel-compilation` trades extra cold host compile time for multi-function parallel JIT.
+   - Disabling `pooling-allocator` saves cold host compile time (appropriate for dev/CLI builds), whereas high-concurrency production deployments can pair `InstancePre` with `PoolingAllocationConfig` and `memory_init_cow(true)`.

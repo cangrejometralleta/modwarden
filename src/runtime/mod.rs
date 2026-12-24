@@ -52,10 +52,12 @@ pub struct PreparedModule {
     pub manifest: Manifest,
     pub wasm_sha256: String,
     pub component: Component,
+    module_pre: ModulePre<HostState>,
 }
 
 pub struct Runtime {
     engine: Engine,
+    linker: Linker<HostState>,
     state_dir: PathBuf,
     store: AdmissionStore,
     stop_ticker: Arc<AtomicBool>,
@@ -138,6 +140,7 @@ impl Runtime {
         config.epoch_interruption(true);
 
         let engine = Engine::new(&config)?;
+        let linker = build_host_linker(&engine)?;
         let stop_ticker = Arc::new(AtomicBool::new(false));
         let engine_clone = engine.clone();
         let stop_clone = stop_ticker.clone();
@@ -153,6 +156,7 @@ impl Runtime {
 
         Ok(Self {
             engine,
+            linker,
             state_dir: cfg.state_dir,
             store,
             stop_ticker,
@@ -167,10 +171,12 @@ impl Runtime {
         wasm_sha256: String,
     ) -> anyhow::Result<Arc<PreparedModule>> {
         let component = Component::from_binary(&self.engine, wasm)?;
+        let module_pre = prepare_module_pre(&self.linker, &component)?;
         Ok(Arc::new(PreparedModule {
             manifest,
             wasm_sha256,
             component,
+            module_pre,
         }))
     }
 
@@ -182,8 +188,8 @@ impl Runtime {
         sink: Arc<dyn EventSink>,
     ) -> RunOutcome {
         let run_id = Uuid::new_v4();
-        let component = match Component::from_binary(&self.engine, wasm) {
-            Ok(c) => c,
+        let prepared = match self.compile(wasm, manifest.clone(), String::new()) {
+            Ok(prepared) => prepared,
             Err(e) => {
                 return RunOutcome {
                     run_id,
@@ -191,11 +197,6 @@ impl Runtime {
                     sensitive_reads: Vec::new(),
                 }
             }
-        };
-        let prepared = PreparedModule {
-            manifest: manifest.clone(),
-            wasm_sha256: String::new(),
-            component,
         };
         self.execute_prepared_with_id(&prepared, input, sink, run_id)
     }
@@ -260,27 +261,6 @@ impl Runtime {
         run_id: Uuid,
     ) -> RunOutcome {
         let started = Instant::now();
-        let mut linker = Linker::new(&self.engine);
-        if let Err(e) = wasmtime_wasi::p2::add_to_linker_sync(&mut linker) {
-            return RunOutcome {
-                run_id,
-                result: Err(RunError::Load(e.to_string())),
-                sensitive_reads: Vec::new(),
-            };
-        }
-        if let Err(e) =
-            Module::add_to_linker::<HostState, wasmtime::component::HasSelf<HostState>>(
-                &mut linker,
-                |state| state,
-            )
-        {
-            return RunOutcome {
-                run_id,
-                result: Err(RunError::Load(e.to_string())),
-                sensitive_reads: Vec::new(),
-            };
-        }
-
         let max_bytes = (module.manifest.limits.memory_mib as usize) * 1024 * 1024;
         let state = HostState {
             manifest: module.manifest.clone(),
@@ -310,7 +290,7 @@ impl Runtime {
         let ticks = (module.manifest.limits.timeout_ms / 10).max(1);
         store.set_epoch_deadline(ticks);
 
-        let instance = match Module::instantiate(&mut store, &module.component, &linker) {
+        let instance = match module.module_pre.instantiate(&mut store) {
             Ok(i) => i,
             Err(e) => {
                 return RunOutcome {
@@ -384,6 +364,25 @@ impl Drop for Runtime {
             let _ = handle.join();
         }
     }
+}
+
+fn build_host_linker(engine: &Engine) -> anyhow::Result<Linker<HostState>> {
+    let mut linker = Linker::new(engine);
+    wasmtime_wasi::p2::add_to_linker_sync(&mut linker)?;
+    Module::add_to_linker::<HostState, wasmtime::component::HasSelf<HostState>>(
+        &mut linker,
+        |state| state,
+    )?;
+    Ok(linker)
+}
+
+fn prepare_module_pre(
+    linker: &Linker<HostState>,
+    component: &Component,
+) -> anyhow::Result<ModulePre<HostState>> {
+    let instance_pre = linker.instantiate_pre(component)?;
+    let module_pre = ModulePre::new(instance_pre)?;
+    Ok(module_pre)
 }
 
 fn classify_trap(err: &wasmtime::Error, mem_denied: bool) -> TrapReason {
