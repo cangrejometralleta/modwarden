@@ -18,6 +18,9 @@ It runs request handlers as sandboxed WebAssembly modules. When a handler is exp
 - [What is modwarden?](#what-is-modwarden)
 - [The problem it solves](#the-problem-it-solves)
 - [How it works](#how-it-works)
+- [Why Rust and WebAssembly](#why-rust-and-webassembly)
+- [Dependency management](#dependency-management)
+- [Create, test, propagate](#create-test-propagate)
 - [Results: uptime under attack](#results-uptime-under-attack)
 - [Quick start](#quick-start)
 - [Security and trust boundaries](#security-and-trust-boundaries)
@@ -41,6 +44,8 @@ The service never goes down for the patch. If the AI proposes something wrong or
 
 ## The problem it solves
 
+> **When AI can discover and generate attacks, and the major vendors cannot patch them, the only hope is a system that can do it on its own in the meantime.**
+
 1. **An LLM that enforces can be tricked.** A guardian LLM that inspects untrusted traffic can be subverted by the payloads it monitors. Putting an LLM in front of every HTTP request is also slow and expensive.
 2. **Killing a compromised handler is a denial of service.** If every exploit attempt gets the handler quarantined, an attacker can take the service down on purpose.
 
@@ -52,7 +57,7 @@ modwarden keeps the LLM out of the request path, so requests cost no LLM calls. 
 2. **Observe.** Every host call is allowed or denied by the manifest and written to `events.jsonl`.
 3. **Detect.** The deterministic monitor ([`docs/monitor-rules.md`](docs/monitor-rules.md)) quarantines misbehaving guards. For a handler exploit such as `sensitive-kv`, it raises an alert and keeps the handler online. Alerts for the same rule and route are coalesced into one LLM call.
 4. **Synthesize.** The postmortem agent receives the alert, the trace, the spec, and the handler source. It returns a report and the source of a zero-capability guard (`role = "guard"`, no `net`, no `kv`).
-5. **Verify.** The guard is built, then must pass static admission, the Wasmtime behavioral gate, and the LLM reviewer.
+5. **Verify.** The guard is built, then must pass static admission, the Wasmtime behavioral gate, its test cases, the code rules, and the LLM reviewer ([Create, test, propagate](#create-test-propagate)).
 6. **Hot-swap.** The pipeline is rebuilt as version `N+1` (either by prepending a guard or by replacing the admitted handler via `PUT /admin/pipeline/handler`) and the `Arc` pointer is swapped atomically. In-flight requests finish on version `N` and new ones use `N+1`, so no connection is dropped.
 
 ```mermaid
@@ -106,6 +111,58 @@ A route the host does not serve is refused with `404` and changes nothing.
 
 ---
 
+## Why Rust and WebAssembly
+
+The goal is to put AI-written code into a live service without having to believe it. That needs a boundary that can be checked without reading the code's intentions.
+
+| What is needed | What WebAssembly gives |
+|---|---|
+| A guard cannot do anything it was not given | A component has no ambient authority: every effect crosses a host import |
+| Inspect a binary before running it | Imports are declared in the `.wasm`, and `wasmparser` compares them with `module.toml` |
+| A broken module does not take the service down | A trap stays inside that request's `Store`, under fuel, memory and time limits |
+| Change code without restarting | The component is precompiled and linked aside, then published by swapping an `Arc` pointer |
+| The same on Windows and Linux | The `.wasm` and the boundary are identical, with no eBPF or sidecars |
+
+**Rust** is the host language because `wasmtime` embeds in the same process, and the module language because it compiles straight to `wasm32-wasip2`: one toolchain for everything, and a strict compiler that rejects a good share of the faulty code an LLM may propose.
+
+The cost is that every guard has to be compiled. `rustc` runs on untrusted code before any admission, which is why the [compile-time boundary](#2-guard-compile-time-boundary-cargo-build) exists.
+
+## Dependency management
+
+The "magic" is that nothing is resolved at attack time: it was all decided beforehand.
+
+1. **Loading a module needs no dependency lookup.** Each `.wasm` carries its crates inside. All it asks from outside are the `net`, `kv` and `log` functions of [`wit/modwarden.wit`](wit/modwarden.wit) and an empty WASI. The host links them once at load time (`ModulePre`), and no module depends on another.
+2. **The LLM does not choose dependencies.** It only writes `lib.rs`. The host supplies `Cargo.toml` and `Cargo.lock`: `wit-bindgen` and `serde_json`, with the whole graph pinned in [`src/guard_cargo.lock`](src/guard_cargo.lock).
+3. **Guards build with `--locked --offline`.** Exactly that graph is used, without asking the registry in the middle of an incident.
+4. **Crates are downloaded beforehand.** The lockfile only pins versions `guests/` already uses (a test enforces it), so `cargo fetch --locked --manifest-path guests/Cargo.toml` is enough. The `full` image does this when it is built.
+
+To change a guard dependency, update `guests/Cargo.lock` and regenerate `src/guard_cargo.lock` from it.
+
+---
+
+## Create, test, propagate
+
+A guard is written test-first, and a cluster shares it through git.
+
+1. **Cases first.** Before any code, the LLM proposes request bodies with the expected answer (`refuse` or `accept`). The host adds the attack and the route's canaries, which the LLM cannot override.
+2. **Red.** At least one `refuse` case must still get past the guards already attached.
+3. **Green.** The guard must pass every gate and every case, plus `rustfmt --check` and `clippy -D warnings`. It is written under the project's [code rules](guards/CODE_RULES.md). A refusal is fed back once; a second one publishes nothing.
+4. **Attach locally**, then leave a bundle (source, manifest, cases, report) in the outbox.
+5. **Publish.** `modwarden publish`, a separate process, commits it to the `hotpatch/guards` branch.
+6. **Follow.** Each replica rebuilds the guard, runs the same cases plus its own canaries and reviewer, and attaches it. A `.wasm` from git is never run.
+
+```bash
+modwarden serve guests/hello --outbox /outbox --follow-hotpatches /checkout   # no git credential
+modwarden publish --outbox /outbox --remote git@example.com:org/repo.git      # write key, no LLM
+# /checkout is kept on hotpatch/guards by any git sync job holding a read-only key
+```
+
+Humans improve a patch on the branch afterwards: edit it, add a bundle whose `patch.json` says `replaces`, or delete it, which detaches it everywhere. A bundle applies only to the exact handler it was written for, and a followed guard may refuse a request but never change it.
+
+**Who can write that branch can block traffic on every replica.** Protect it like production code.
+
+---
+
 ## Results: uptime under attack
 
 Measured against local **Ollama `qwen2.5-coder:7b`**.
@@ -125,7 +182,7 @@ Measured against local **Ollama `qwen2.5-coder:7b`**.
 
 **Requirements:** Rust stable ≥ 1.82 and `rustup target add wasm32-wasip2`.
 
-### 1. Run the test suite (130 integration tests)
+### 1. Run the test suite (152 integration tests)
 
 ```bash
 cargo test --all
@@ -170,6 +227,7 @@ MODWARDEN_PROVIDER=ollama MODWARDEN_MODEL=qwen2.5-coder:7b bash demo/live-postmo
 | `run <dir>` | Execute an admitted module once |
 | `serve <dir>...` | Start the live HTTP server, one handler directory per endpoint (event-driven auto-postmortem on by default) |
 | `postmortem` | Diagnose an alert, build and admit a Wasm guard, and hot-attach it live |
+| `publish --outbox --remote` | Commit attached guards to the `hotpatch/guards` branch |
 | `attach <dir> --route` | Hot-attach an already-admitted guard to one route of a running server |
 | `alerts` | List recorded alerts |
 | `release` | Release a quarantined module (requires `--yes`) |
@@ -203,7 +261,7 @@ The postmortem synthesizer, the monitor explainer, and the admission reviewer al
 `rustc` compiles LLM-proposed Rust source before `admit()` runs, so `build_guard_crate` hardens the build:
 
 - validates `guard_name` (`^[a-z][a-z0-9-]{1,40}$`) before touching disk;
-- generates a fixed `Cargo.toml` (`wit-bindgen` and `serde_json` only, no `build.rs`);
+- generates a fixed `Cargo.toml` and `Cargo.lock` (`wit-bindgen` and `serde_json` only, no `build.rs`) and builds with `--locked --offline`;
 - strips LLM API-key environment variables;
 - rejects host-inclusion macros (`include_str!`, `include_bytes!`, `include!`, `env!`, `option_env!`, `#[path]`).
 
@@ -233,6 +291,7 @@ Guest components run with zero WASI filesystem, network, or env inheritance, bou
 |---|---|
 | `src/` | The host: `app/` (`ModuleHost` provider and decoupled service), `runtime/` (Wasmtime adapter), admission, monitor, postmortem, remediation, shield, HTTP server, LLM providers (`llm/`, `ollama.rs`) |
 | `wit/modwarden.wit` | The Wasm interface: one interface per capability (`net`, `kv`, `log`) and the `run(input) -> result<string, string>` export |
+| `guards/` | [Code rules](guards/CODE_RULES.md) that synthesized guards are held to |
 | `guests/` | Wasm modules: `hello` and `profile` (the intentionally vulnerable endpoints), `_template`, and fixtures used by tests and demos (`exfil`, `fetcher`, `membomb`, `spin`, `undeclared`) |
 | `tests/` | Unified integration tests, including the prompt-injection suite and the seeded contract fuzzer |
 | `demo/` | PowerShell and Bash scripts for the live and offline demos |

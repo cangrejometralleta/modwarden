@@ -5,6 +5,7 @@ use modwarden::admission::review::{
 };
 use modwarden::admission::store::AdmissionStore;
 use modwarden::events::{JsonlSink, MemorySink};
+use modwarden::follow::{spawn_follower, Follower, FollowerConfig};
 use modwarden::hash::sha256_hex;
 use modwarden::llm::build_chat_model;
 use modwarden::manifest::Manifest;
@@ -16,6 +17,7 @@ use modwarden::postmortem::{
     run_postmortem, LlmPostmortem, MaliciousPostmortem, PostmortemSynthesizer, SpecGuardPostmortem,
 };
 use modwarden::remediation::{attach_auto_remediation, RemediationConfig};
+use modwarden::publish::{publish_outbox, DEFAULT_HOTPATCH_BRANCH};
 use modwarden::runtime::caps::seed_demo_hello_kv;
 use modwarden::runtime::{RunError, Runtime, RuntimeConfig};
 use modwarden::server::{router, PipelineTable, ServerState};
@@ -23,7 +25,11 @@ use modwarden::settings::{load_llm_settings, LlmOverrides, LlmProvider};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::sync::Arc;
+use std::time::Duration;
 use uuid::Uuid;
+
+const DEFAULT_PUBLISH_INTERVAL_SECS: u64 = 5;
+const DEFAULT_FOLLOW_INTERVAL_SECS: u64 = 10;
 
 #[derive(Parser)]
 #[command(
@@ -127,6 +133,15 @@ enum Commands {
         wit: PathBuf,
         #[arg(long)]
         guards_dir: Option<PathBuf>,
+        /// Leave attached guards here for `modwarden publish`
+        #[arg(long)]
+        outbox: Option<PathBuf>,
+        /// Attach the guards found in this read-only checkout of the hotpatch branch
+        #[arg(long)]
+        follow_hotpatches: Option<PathBuf>,
+        /// Seconds between scans of that checkout
+        #[arg(long, default_value_t = DEFAULT_FOLLOW_INTERVAL_SECS)]
+        follow_interval: u64,
         #[arg(long, value_enum)]
         synthesizer: Option<SynthesizerKind>,
         #[arg(long, value_enum)]
@@ -137,6 +152,22 @@ enum Commands {
         api_url: Option<String>,
         #[arg(long)]
         api_key: Option<String>,
+    },
+    /// Commit guards from an outbox to a git branch; the only command that needs write access
+    Publish {
+        #[arg(long)]
+        outbox: PathBuf,
+        /// URL or path of the repository that receives the patches
+        #[arg(long)]
+        remote: String,
+        #[arg(long, default_value = DEFAULT_HOTPATCH_BRANCH)]
+        branch: String,
+        /// Publish what is pending and exit
+        #[arg(long)]
+        once: bool,
+        /// Seconds between scans of the outbox
+        #[arg(long, default_value_t = DEFAULT_PUBLISH_INTERVAL_SECS)]
+        interval: u64,
     },
     /// Diagnose an alert, build + admit a Wasm guard, and hot-attach it live
     Postmortem {
@@ -405,6 +436,9 @@ fn run_cli(cli: Cli) -> anyhow::Result<ExitCode> {
             no_auto_postmortem,
             wit,
             guards_dir,
+            outbox,
+            follow_hotpatches,
+            follow_interval,
             synthesizer,
             reviewer,
             model,
@@ -435,6 +469,9 @@ fn run_cli(cli: Cli) -> anyhow::Result<ExitCode> {
             let monitor = Arc::new(Monitor::new(&cli.state, store, DEFAULT_BASELINE_RUNS));
             let sink = Arc::new(JsonlSink::open(&cli.state.join("events.jsonl"))?);
 
+            let effective_guards = guards_dir.unwrap_or_else(|| cli.state.join("guards"));
+            let shared_target = PathBuf::from("guests").join("target");
+            let target_dir = shared_target.exists().then_some(shared_target);
             let _auto_remediation = if !no_auto_postmortem {
                 let synth = resolve_synthesizer(
                     synthesizer,
@@ -442,16 +479,19 @@ fn run_cli(cli: Cli) -> anyhow::Result<ExitCode> {
                     api_url.clone(),
                     api_key.clone(),
                 )?;
-                let rev = resolve_reviewer(reviewer, model, api_url, api_key)?;
-                let effective_guards = guards_dir.unwrap_or_else(|| cli.state.join("guards"));
-                let shared_target = PathBuf::from("guests").join("target");
-                let target_dir = shared_target.exists().then_some(shared_target);
+                let rev = resolve_reviewer(
+                    reviewer,
+                    model.clone(),
+                    api_url.clone(),
+                    api_key.clone(),
+                )?;
                 Some(attach_auto_remediation(
                     RemediationConfig {
                         state_dir: cli.state.clone(),
-                        wit_dir: wit,
-                        guards_dir: effective_guards,
-                        target_dir,
+                        wit_dir: wit.clone(),
+                        guards_dir: effective_guards.clone(),
+                        target_dir: target_dir.clone(),
+                        outbox,
                     },
                     &monitor,
                     rt.clone(),
@@ -461,6 +501,23 @@ fn run_cli(cli: Cli) -> anyhow::Result<ExitCode> {
                 ))
             } else {
                 None
+            };
+
+            let _follower = match follow_hotpatches {
+                Some(source_dir) => {
+                    let reviewer = resolve_reviewer(reviewer, model, api_url, api_key)?;
+                    let cfg = FollowerConfig {
+                        source_dir,
+                        state_dir: cli.state.clone(),
+                        wit_dir: wit,
+                        guards_dir: effective_guards,
+                        target_dir,
+                    };
+                    let follower = Follower::new(cfg, rt.clone(), table.clone(), reviewer);
+                    let interval = Duration::from_secs(follow_interval.max(1));
+                    Some(spawn_follower(follower, interval))
+                }
+                None => None,
             };
 
             let state = Arc::new(ServerState {
@@ -480,6 +537,29 @@ fn run_cli(cli: Cli) -> anyhow::Result<ExitCode> {
             })?;
             Ok(ExitCode::SUCCESS)
         }
+
+        Commands::Publish {
+            outbox,
+            remote,
+            branch,
+            once,
+            interval,
+        } => loop {
+            match publish_outbox(&outbox, &remote, &branch) {
+                Ok(published) => {
+                    for path in published {
+                        println!("published {path}");
+                    }
+                }
+                Err(err) if once => return Err(err),
+                // The bundles stay in the outbox for the next scan.
+                Err(err) => eprintln!("publish failed: {err:#}"),
+            }
+            if once {
+                return Ok(ExitCode::SUCCESS);
+            }
+            std::thread::sleep(Duration::from_secs(interval.max(1)));
+        },
 
         Commands::Postmortem {
             alert,

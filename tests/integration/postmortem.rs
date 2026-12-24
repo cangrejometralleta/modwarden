@@ -52,11 +52,7 @@ async fn start_server(state_dir: &TempDir, handler_dir: &Path) -> String {
     let store = AdmissionStore::open(state_dir.path()).unwrap();
     let handler = rt.load_admitted(handler_dir).unwrap();
     let table = Arc::new(PipelineTable::open(vec![handler.into()]).unwrap());
-    let monitor = Arc::new(Monitor::new(
-        state_dir.path(),
-        store,
-        DEFAULT_BASELINE_RUNS,
-    ));
+    let monitor = Arc::new(Monitor::new(state_dir.path(), store, DEFAULT_BASELINE_RUNS));
     let sink = Arc::new(JsonlSink::open(&state_dir.path().join("events.jsonl")).unwrap());
 
     let state = Arc::new(ServerState {
@@ -247,7 +243,9 @@ async fn prompt_injected_postmortem_guard_with_net_is_rejected_by_admission() {
     // Server pipeline remains at version 1 with 0 guards
     let health: serde_json::Value = tokio::task::spawn_blocking({
         let url = format!("{base_url}/health");
-        move || serde_json::from_str(&ureq::get(&url).call().unwrap().into_string().unwrap()).unwrap()
+        move || {
+            serde_json::from_str(&ureq::get(&url).call().unwrap().into_string().unwrap()).unwrap()
+        }
     })
     .await
     .unwrap();
@@ -269,7 +267,13 @@ fn missing_target_dir_defaults_inside_guard_dir() {
     let guard_dir = PathBuf::from("guards").join("guard-x");
     let got = resolve_target_dir(None, &guard_dir).unwrap();
     assert!(got.is_absolute());
-    assert_eq!(got, std::env::current_dir().unwrap().join(&guard_dir).join("target"));
+    assert_eq!(
+        got,
+        std::env::current_dir()
+            .unwrap()
+            .join(&guard_dir)
+            .join("target")
+    );
 }
 
 #[test]
@@ -309,7 +313,10 @@ fn build_guard_crate_rejects_invalid_guard_names_before_touching_disk() {
                 .to_string(),
         };
         let res = build_guard_crate(&guards_dir, &wit_dir, None, &artifact);
-        assert!(res.is_err(), "expected invalid guard_name {bad:?} to be rejected");
+        assert!(
+            res.is_err(),
+            "expected invalid guard_name {bad:?} to be rejected"
+        );
 
         assert_eq!(
             std::fs::read_dir(&guards_dir).unwrap().count(),
@@ -351,11 +358,71 @@ fn build_guard_crate_rejects_compile_time_host_macros_before_touching_disk() {
                 "name = \"safe-guard-name\"\nversion = \"0.1.0\"\nrole = \"guard\"\n".to_string(),
         };
         let res = build_guard_crate(&guards_dir, &wit_dir, None, &artifact);
-        assert!(res.is_err(), "expected host macro in {bad_src:?} to be rejected");
+        assert!(
+            res.is_err(),
+            "expected host macro in {bad_src:?} to be rejected"
+        );
         assert_eq!(
             std::fs::read_dir(&guards_dir).unwrap().count(),
             0,
             "guards_dir must stay untouched when guard_lib_rs is rejected"
         );
     }
+}
+
+/// The guard's dependency graph is the host's choice, not whatever the registry serves that day.
+#[test]
+fn guard_builds_use_the_pinned_lockfile_unchanged() {
+    let sandbox = TempDir::new().unwrap();
+    let root = common::repo_root();
+    common::ensure_guests_built();
+    let artifact = PostmortemArtifact {
+        guard_name: "guard-locked".to_string(),
+        report_markdown: String::new(),
+        guard_lib_rs: r#"wit_bindgen::generate!({ world: "module", path: "wit" });
+struct Component;
+impl Guest for Component {
+    fn run(input: String) -> Result<String, String> {
+        Ok(input)
+    }
+}
+export!(Component);
+"#
+        .to_string(),
+        guard_manifest_toml: "name = \"guard-locked\"\nversion = \"0.1.0\"\nrole = \"guard\"\n"
+            .to_string(),
+    };
+
+    let target = root.join("guests").join("target");
+    let guard_dir =
+        build_guard_crate(sandbox.path(), &root.join("wit"), Some(&target), &artifact).unwrap();
+
+    assert_eq!(
+        std::fs::read_to_string(guard_dir.join("Cargo.lock")).unwrap(),
+        std::fs::read_to_string(root.join("src/guard_cargo.lock")).unwrap()
+    );
+}
+
+/// Building or fetching `guests/` must be enough to compile a guard offline.
+#[test]
+fn guard_lockfile_only_pins_versions_the_guests_already_use() {
+    let read = |path: &str| {
+        let lock: toml::Value =
+            toml::from_str(&std::fs::read_to_string(common::repo_root().join(path)).unwrap())
+                .unwrap();
+        lock["package"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|package| package.get("source").is_some())
+            .map(|package| format!("{} {}", package["name"], package["version"]))
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+
+    let guard = read("src/guard_cargo.lock");
+    let guests = read("guests/Cargo.lock");
+
+    let missing: Vec<_> = guard.difference(&guests).collect();
+    assert!(!guard.is_empty());
+    assert!(missing.is_empty(), "not in guests/Cargo.lock: {missing:?}");
 }

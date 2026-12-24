@@ -2,17 +2,19 @@ use crate::admission::review::{AdmissionDecision, Reviewer};
 use crate::admission::store::AdmissionStore;
 use crate::app::providers::LoadedModule;
 use crate::app::service::{PipelineHandle, PipelineTable};
+use crate::bundle::{format_patch_origin, write_bundle, Bundle, PatchInfo};
+use crate::cases::GuardCase;
 use crate::events::Event;
 use crate::manifest::{RouteId, RouteSpec};
 use crate::monitor::{Alert, Monitor};
 use crate::postmortem::{
-    admit_verified_guard, build_guard_crate, canonical_canaries, read_handler_spec,
-    PostmortemContext, PostmortemSynthesizer,
+    canonical_canaries, read_handler_spec, synthesize_verified_guard, GuardWorkspace,
+    PostmortemArtifact, PostmortemContext, PostmortemSynthesizer, VerifiedGuard,
 };
 use crate::runtime::Runtime;
 use anyhow::Context;
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -25,6 +27,8 @@ pub struct RemediationConfig {
     pub wit_dir: PathBuf,
     pub guards_dir: PathBuf,
     pub target_dir: Option<PathBuf>,
+    /// Where attached guards are left for `modwarden publish`; `None` keeps them local.
+    pub outbox: Option<PathBuf>,
 }
 
 struct RemediationSignal {
@@ -76,7 +80,10 @@ pub fn attach_auto_remediation(
     let table_hook = table.clone();
     let seen_hook = seen.clone();
     monitor.subscribe_remediation(Arc::new(move |alert: &Alert, events: &[Event]| {
-        let Some(route) = alert.route.as_deref().and_then(|raw| raw.parse::<RouteId>().ok())
+        let Some(route) = alert
+            .route
+            .as_deref()
+            .and_then(|raw| raw.parse::<RouteId>().ok())
         else {
             return;
         };
@@ -137,6 +144,24 @@ fn run_remediation_loop(
     }
 }
 
+fn write_outbox(
+    outbox: &Path,
+    artifact: PostmortemArtifact,
+    cases: Vec<GuardCase>,
+    patch: PatchInfo,
+) -> anyhow::Result<()> {
+    let bundle = Bundle {
+        guard_name: artifact.guard_name,
+        lib_rs: artifact.guard_lib_rs,
+        manifest_toml: artifact.guard_manifest_toml,
+        cases,
+        report_md: artifact.report_markdown,
+        patch,
+    };
+    write_bundle(outbox, &bundle)?;
+    Ok(())
+}
+
 fn apply_live_remediation(
     cfg: &RemediationConfig,
     signal: &RemediationSignal,
@@ -153,7 +178,27 @@ fn apply_live_remediation(
         .context("active handler declares no [route]")?;
     let alert = &signal.alert;
     let ctx = build_incident_context(cfg, signal, &handler, &route)?;
-    let artifact = synthesizer.synthesize(&ctx)?;
+    let store = AdmissionStore::open(&cfg.state_dir)?;
+    let guard = synthesize_verified_guard(
+        ctx,
+        &canonical_canaries(&route)?,
+        synthesizer,
+        reviewer,
+        &GuardWorkspace {
+            runtime,
+            store: &store,
+            guards_dir: &cfg.guards_dir,
+            wit_dir: &cfg.wit_dir,
+            target_dir: cfg.target_dir.as_deref(),
+            active_guards: &snapshot.guards,
+        },
+    )?;
+    let VerifiedGuard {
+        artifact,
+        guard_dir,
+        cases,
+        decision,
+    } = guard;
 
     std::fs::create_dir_all(cfg.state_dir.join("alerts"))?;
     let report_path = cfg
@@ -162,33 +207,36 @@ fn apply_live_remediation(
         .join(format!("{}-postmortem.md", alert.id));
     std::fs::write(&report_path, &artifact.report_markdown)?;
 
-    std::fs::create_dir_all(&cfg.guards_dir)?;
-    let guard_dir = build_guard_crate(
-        &cfg.guards_dir,
-        &cfg.wit_dir,
-        cfg.target_dir.as_deref(),
-        &artifact,
-    )?;
-
-    let store = AdmissionStore::open(&cfg.state_dir)?;
-    let canaries = canonical_canaries(&route)?;
-    let canary_refs: Vec<&str> = canaries.iter().map(String::as_str).collect();
-    let decision = admit_verified_guard(
-        runtime,
-        &guard_dir,
-        alert.trigger_input.as_deref(),
-        &canary_refs,
-        reviewer,
-        &store,
-    )?;
     match decision {
         AdmissionDecision::Admit { .. } => {
-            let prepared = runtime.load_admitted(&guard_dir)?;
-            match pipeline.prepend_guard_for(prepared, snapshot.handler_since)? {
-                Some(next_ver) => eprintln!(
-                    "auto-postmortem attached guard '{}' (pipeline_version={next_ver})",
-                    artifact.guard_name
-                ),
+            let origin = format_patch_origin(
+                &route.id().to_string(),
+                &artifact.guard_lib_rs,
+                &artifact.guard_manifest_toml,
+            );
+            // Lets the follower recognise this guard when its own bundle comes back.
+            let guard =
+                LoadedModule::from(runtime.load_admitted(&guard_dir)?).with_origin(origin, false);
+            match pipeline.prepend_guard_for(guard, snapshot.handler_since)? {
+                Some(next_ver) => {
+                    eprintln!(
+                        "auto-postmortem attached guard '{}' (pipeline_version={next_ver})",
+                        artifact.guard_name
+                    );
+                    if let Some(outbox) = &cfg.outbox {
+                        let patch = PatchInfo {
+                            route: route.id().to_string(),
+                            handler_sha256: handler.sha256.clone(),
+                            rule: alert.rule.clone(),
+                            created_at: chrono::Utc::now(),
+                            replaces: None,
+                        };
+                        // The local patch stands even if it cannot be handed on.
+                        if let Err(err) = write_outbox(outbox, artifact, cases, patch) {
+                            eprintln!("auto-postmortem could not write the outbox: {err:#}");
+                        }
+                    }
+                }
                 None => eprintln!(
                     "auto-postmortem dropped guard '{}': the handler was replaced meanwhile",
                     artifact.guard_name
@@ -219,8 +267,8 @@ fn build_incident_context(
     route: &RouteSpec,
 ) -> anyhow::Result<PostmortemContext> {
     let spec_markdown = read_handler_spec(route)?;
-    let handler_source = std::fs::read_to_string(handler.source_dir.join("src").join("lib.rs"))
-        .unwrap_or_default();
+    let handler_source =
+        std::fs::read_to_string(handler.source_dir.join("src").join("lib.rs")).unwrap_or_default();
     let wit = std::fs::read_to_string(cfg.wit_dir.join("modwarden.wit")).unwrap_or_default();
 
     Ok(PostmortemContext {
@@ -230,5 +278,7 @@ fn build_incident_context(
         spec_markdown,
         handler_source,
         wit,
+        cases: Vec::new(),
+        feedback: None,
     })
 }

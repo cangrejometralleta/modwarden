@@ -85,6 +85,7 @@ async fn start_server() -> Server {
             wit_dir: root.join("wit"),
             guards_dir: guards.path().to_path_buf(),
             target_dir: Some(root.join("guests").join("target")),
+            outbox: None,
         },
         &monitor,
         rt.clone(),
@@ -215,11 +216,12 @@ async fn profile_exploit_is_patched_on_profile_only_without_downtime() {
             (url.clone(), stop.clone(), served.clone(), failed.clone());
         workers.push(tokio::task::spawn_blocking(move || {
             while !stop.load(Ordering::Relaxed) {
-                let status = if worker % 2 == 0 {
-                    post_hello(&url, "joaco").0
+                let (status, answer) = if worker % 2 == 0 {
+                    post_hello(&url, "joaco")
                 } else {
-                    put_profile(&url, r#"{"name":"amy","display_name":"Amy"}"#).0
+                    put_profile(&url, r#"{"name":"amy","display_name":"Amy"}"#)
                 };
+                if status != 200 { eprintln!("FAILED-REQUEST {worker} {status} {answer}"); }
                 let counter = if status == 200 { &served } else { &failed };
                 counter.fetch_add(1, Ordering::Relaxed);
             }

@@ -6,6 +6,8 @@ mod admission_static;
 mod api_architecture;
 #[path = "integration/auto_remediation.rs"]
 mod auto_remediation;
+#[path = "integration/bundle.rs"]
+mod bundle;
 #[path = "integration/caps.rs"]
 mod caps;
 #[path = "integration/cli.rs"]
@@ -14,6 +16,8 @@ mod cli;
 mod contract_fuzz;
 #[path = "integration/detectors.rs"]
 mod detectors;
+#[path = "integration/follow.rs"]
+mod follow;
 #[path = "integration/guests_build.rs"]
 mod guests_build;
 #[path = "integration/live_pipeline.rs"]
@@ -36,3 +40,5 @@ mod review;
 mod run_gate;
 #[path = "integration/runtime_limits.rs"]
 mod runtime_limits;
+#[path = "integration/synthesis.rs"]
+mod synthesis;

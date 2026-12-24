@@ -14,6 +14,7 @@ pub const HANDLER_ROLE_REQUIRED: &str =
 pub const ROUTE_REQUIRED: &str = "handler module.toml declares no [route]";
 pub const ROUTE_NOT_SERVED: &str = "route not served";
 pub const DUPLICATE_ROUTE: &str = "two handlers declare the same route";
+pub const GUARD_CHANGED_REQUEST: &str = "a followed guard may not change the request";
 pub const HANDLERS_REQUIRED: &str = "at least one handler is required";
 
 /// Immutable stage snapshot swapped atomically on live pipeline updates.
@@ -91,6 +92,24 @@ impl PipelineHandle {
             handler: writer.handler.clone(),
         });
         Ok(Some(next_version))
+    }
+
+    /// Atomically removes the guards of one propagated patch; `None` when there were none.
+    pub fn detach_guard(&self, origin: &str) -> Option<u64> {
+        let mut writer = self.inner.write().unwrap();
+        let mut guards = writer.guards.clone();
+        guards.retain(|g| g.origin.as_deref() != Some(origin));
+        if guards.len() == writer.guards.len() {
+            return None;
+        }
+        let next_version = writer.version + 1;
+        *writer = Arc::new(PipelineSnapshot {
+            version: next_version,
+            handler_since: writer.handler_since,
+            guards,
+            handler: writer.handler.clone(),
+        });
+        Some(next_version)
     }
 
     /// Atomically swaps the primary handler and clears prior hot-patch guards.
@@ -287,7 +306,11 @@ impl PipelineService {
             if self.host.check_quarantined(&guard.sha256) {
                 continue;
             }
-            current = self.host.run_module(guard, route, &current, input)?;
+            let checked = self.host.run_module(guard, route, &current, input)?;
+            if guard.must_be_pure && checked != current {
+                return Err(refuse_invalid_input(GUARD_CHANGED_REQUEST));
+            }
+            current = checked;
         }
         Ok(current)
     }

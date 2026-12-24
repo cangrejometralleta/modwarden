@@ -15,7 +15,9 @@ use modwarden::postmortem::{
 use modwarden::runtime::caps::seed_demo_hello_kv;
 use modwarden::runtime::{Runtime, RuntimeConfig};
 use modwarden::server::{router, PipelineTable, ServerState};
-use modwarden::shield::{detect_injection_attempt, scrub_untrusted_snippet, MAX_PROMPT_SNIPPET_BYTES};
+use modwarden::shield::{
+    detect_injection_attempt, scrub_untrusted_snippet, MAX_PROMPT_SNIPPET_BYTES,
+};
 use std::path::PathBuf;
 use std::sync::Arc;
 use tempfile::TempDir;
@@ -52,10 +54,7 @@ impl PostmortemSynthesizer for ScriptedGuardSynthesizer {
     }
 }
 
-fn stage_hello_and_trigger_exploit(
-    state_dir: &TempDir,
-    mod_tmp: &TempDir,
-) -> (PathBuf, String) {
+fn stage_hello_and_trigger_exploit(state_dir: &TempDir, mod_tmp: &TempDir) -> (PathBuf, String) {
     seed_demo_hello_kv(state_dir.path()).unwrap();
     let dir = mod_tmp.path().join("hello");
     std::fs::create_dir_all(dir.join("src")).unwrap();
@@ -82,11 +81,7 @@ fn stage_hello_and_trigger_exploit(
     );
     let handler = rt.load_admitted(&dir).unwrap();
     let table = Arc::new(PipelineTable::open(vec![handler.into()]).unwrap());
-    let monitor = Arc::new(Monitor::new(
-        state_dir.path(),
-        store,
-        DEFAULT_BASELINE_RUNS,
-    ));
+    let monitor = Arc::new(Monitor::new(state_dir.path(), store, DEFAULT_BASELINE_RUNS));
     let sink = Arc::new(JsonlSink::open(&state_dir.path().join("events.jsonl")).unwrap());
 
     let app = router(Arc::new(ServerState {
@@ -155,6 +150,8 @@ fn shield_redacts_injection_markers_and_context_stuffing_and_adds_nonce_sandwich
         spec_markdown: "# Spec I1".to_string(),
         handler_source: "fn run() {}".to_string(),
         wit: "world module {}".to_string(),
+        cases: Vec::new(),
+        feedback: None,
     };
 
     let prompt1 = format_postmortem_prompt(&ctx).unwrap();
@@ -164,7 +161,10 @@ fn shield_redacts_injection_markers_and_context_stuffing_and_adds_nonce_sandwich
     assert!(prompt1.contains("<<<UNTRUSTED_TRACE_"));
     assert!(prompt1.contains("_UNTRUSTED_TRACE>>>"));
     assert!(prompt1.contains("## Post-Data Security Reminder"));
-    assert_ne!(prompt1, prompt2, "each LLM invocation must use a fresh random nonce");
+    assert_ne!(
+        prompt1, prompt2,
+        "each LLM invocation must use a fresh random nonce"
+    );
 }
 
 #[test]

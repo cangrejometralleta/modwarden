@@ -18,6 +18,9 @@ Ejecuta los manejadores de peticiones (*handlers*) como módulos WebAssembly ais
 - [¿Qué es modwarden?](#qué-es-modwarden)
 - [El problema que resuelve](#el-problema-que-resuelve)
 - [Cómo funciona](#cómo-funciona)
+- [Por qué Rust y WebAssembly](#por-qué-rust-y-webassembly)
+- [Gestión de dependencias](#gestión-de-dependencias)
+- [Crea, prueba, propaga](#crea-prueba-propaga)
 - [Resultados: disponibilidad bajo ataque](#resultados-disponibilidad-bajo-ataque)
 - [Inicio rápido](#inicio-rápido)
 - [Seguridad y fronteras de confianza](#seguridad-y-fronteras-de-confianza)
@@ -41,6 +44,8 @@ El servicio nunca cae durante el parcheo. Si la IA propone código erróneo o ma
 
 ## El problema que resuelve
 
+> **Cuando es posible descubrir y generar ataques con IA, y los principales proveedores no tienen la capacidad de parcharlos, la única esperanza es un sistema que pueda hacerlo por sí solo en el entretanto.**
+
 1. **Una LLM que actúa como policía puede ser engañada.** Un guardián basado en LLM que inspecciona tráfico no confiable puede ser manipulado por las mismas cargas útiles que vigila. Poner una LLM delante de cada petición HTTP también es lento y costoso.
 2. **Matar un *handler* comprometido provoca denegación de servicio.** Si cada intento de exploit pone en cuarentena al manejador principal, un atacante puede tumbar el servicio deliberadamente.
 
@@ -52,7 +57,7 @@ modwarden mantiene a la LLM fuera de la ruta de peticiones, por lo que atender t
 2. **Observar.** Cada llamada al host es permitida o denegada según el manifiesto y registrada en `events.jsonl`.
 3. **Detectar.** El monitor determinista ([`docs/monitor-rules.es.md`](docs/monitor-rules.es.md)) pone en cuarentena a *guards* maliciosos. Ante un exploit en el *handler* como `sensitive-kv`, emite una alerta manteniendo el *handler* en línea. Las alertas de la misma regla y ruta se agrupan en una única llamada a la LLM por generación.
 4. **Sintetizar.** El agente postmortem recibe la alerta, la traza, la especificación y el código fuente del *handler*. Devuelve un informe y el código de un *guard* sin capacidades privilegiadas (`role = "guard"`, sin `net`, sin `kv`).
-5. **Verificar.** El *guard* se compila y debe superar la admisión estática, la compuerta conductual en Wasmtime y el revisor LLM.
+5. **Verificar.** El *guard* se compila y debe superar la admisión estática, la compuerta conductual en Wasmtime, sus casos de prueba, las normas de código y el revisor LLM ([Crea, prueba, propaga](#crea-prueba-propaga)).
 6. **Intercambio en caliente (*hot-swap*).** El pipeline se reconstruye como versión `N+1` (ya sea anteponiendo un *guard* o reemplazando el *handler* admitido vía `PUT /admin/pipeline/handler`) y el puntero `Arc` se intercambia atómicamente. Las peticiones en vuelo terminan en la versión `N` y las nuevas usan `N+1`, sin cortar ninguna conexión.
 
 ```mermaid
@@ -106,6 +111,58 @@ Una ruta que el host no sirve se rechaza con `404` y no cambia nada.
 
 ---
 
+## Por qué Rust y WebAssembly
+
+El objetivo es meter en un servicio vivo código que escribió una IA, sin tener que creerle. Eso pide una frontera que se pueda comprobar sin leer las intenciones del código.
+
+| Lo que se necesita | Lo que aporta WebAssembly |
+|---|---|
+| Que un *guard* no pueda hacer nada que no se le dio | Un componente no tiene autoridad ambiental: todo efecto pasa por un import del host |
+| Revisar un binario antes de ejecutarlo | Los imports están declarados en el `.wasm` y `wasmparser` los compara con `module.toml` |
+| Que un módulo roto no tumbe el servicio | Un *trap* queda aislado en el `Store` de esa petición, con límites de *fuel*, memoria y tiempo |
+| Cambiar código sin reiniciar | El componente se precompila y enlaza aparte, y se publica cambiando un puntero `Arc` |
+| Lo mismo en Windows y Linux | El `.wasm` y la frontera son iguales, sin eBPF ni *sidecars* |
+
+**Rust** es el lenguaje del host porque `wasmtime` se integra en el mismo proceso, y el de los módulos porque compila directo a `wasm32-wasip2`: un solo toolchain para todo, y un compilador estricto que rechaza buena parte del código defectuoso que puede proponer una LLM.
+
+El costo es que cada *guard* hay que compilarlo. `rustc` corre sobre código no confiable antes de cualquier admisión, por eso existe la [frontera de compilación](#2-frontera-de-compilación-del-guard-cargo-build).
+
+## Gestión de dependencias
+
+La «magia» es que en el momento del ataque no se resuelve nada: todo quedó decidido antes.
+
+1. **Al cargar un módulo no hay dependencias que buscar.** Cada `.wasm` lleva sus crates dentro. Lo único que pide fuera son las funciones `net`, `kv` y `log` de [`wit/modwarden.wit`](wit/modwarden.wit) y un WASI vacío. El host las enlaza una vez al cargar (`ModulePre`), y ningún módulo depende de otro.
+2. **La LLM no elige dependencias.** Solo escribe `lib.rs`. El `Cargo.toml` y el `Cargo.lock` los pone el host: `wit-bindgen` y `serde_json`, con todo el grafo fijado en [`src/guard_cargo.lock`](src/guard_cargo.lock).
+3. **Los *guards* compilan con `--locked --offline`.** Se usa exactamente ese grafo, sin consultar el registro en pleno incidente.
+4. **Los crates se descargan antes.** El lockfile solo fija versiones que `guests/` ya usa (una prueba lo exige), así que basta con `cargo fetch --locked --manifest-path guests/Cargo.toml`. La imagen `full` ya lo hace al construirse.
+
+Para cambiar una dependencia de los *guards*, actualiza `guests/Cargo.lock` y regenera `src/guard_cargo.lock` a partir de él.
+
+---
+
+## Crea, prueba, propaga
+
+Un *guard* se escribe empezando por las pruebas, y un clúster lo comparte por git.
+
+1. **Primero los casos.** Antes de cualquier código, la LLM propone cuerpos de petición con la respuesta esperada (`refuse` o `accept`). El host añade el ataque y los canarios de la ruta, que la LLM no puede anular.
+2. **Rojo.** Al menos un caso `refuse` debe seguir pasando los *guards* ya adjuntos.
+3. **Verde.** El *guard* debe superar todas las compuertas y todos los casos, además de `rustfmt --check` y `clippy -D warnings`. Se escribe siguiendo las [normas de código](guards/CODE_RULES.md) del proyecto. Un rechazo se le devuelve una vez; con el segundo no se publica nada.
+4. **Se adjunta localmente** y se deja un paquete (fuente, manifiesto, casos, informe) en el *outbox*.
+5. **Publicar.** `modwarden publish`, un proceso aparte, lo confirma en la rama `hotpatch/guards`.
+6. **Seguir.** Cada réplica recompila el *guard*, ejecuta los mismos casos más sus propios canarios y revisor, y lo adjunta. Nunca se ejecuta un `.wasm` venido de git.
+
+```bash
+modwarden serve guests/hello --outbox /outbox --follow-hotpatches /checkout   # sin credencial de git
+modwarden publish --outbox /outbox --remote git@example.com:org/repo.git      # clave de escritura, sin LLM
+# /checkout lo mantiene en hotpatch/guards cualquier tarea de sincronización con clave de solo lectura
+```
+
+Después, las personas mejoran el parche en la rama: lo editan, agregan un paquete cuyo `patch.json` diga `replaces`, o lo borran, lo que lo desadjunta en todas partes. Un paquete se aplica solo al *handler* exacto para el que se escribió, y un *guard* seguido puede rechazar una petición pero nunca modificarla.
+
+**Quien pueda escribir en esa rama puede bloquear tráfico en todas las réplicas.** Protégela como código de producción.
+
+---
+
 ## Resultados: disponibilidad bajo ataque
 
 Medido contra **Ollama `qwen2.5-coder:7b`** ejecutándose localmente.
@@ -125,7 +182,7 @@ Medido contra **Ollama `qwen2.5-coder:7b`** ejecutándose localmente.
 
 **Requisitos:** Rust estable ≥ 1.82 y `rustup target add wasm32-wasip2`.
 
-### 1. Ejecutar la suite de pruebas (130 pruebas de integración)
+### 1. Ejecutar la suite de pruebas (152 pruebas de integración)
 
 ```bash
 cargo test --all
@@ -170,6 +227,7 @@ MODWARDEN_PROVIDER=ollama MODWARDEN_MODEL=qwen2.5-coder:7b bash demo/live-postmo
 | `run <dir>` | Ejecuta una vez un módulo admitido |
 | `serve <dir>...` | Inicia el servidor HTTP en vivo, un directorio de *handler* por endpoint (autorremediación postmortem activada por defecto) |
 | `postmortem` | Diagnostica una alerta, compila y admite un *guard* Wasm y lo adjunta en caliente |
+| `publish --outbox --remote` | Confirma los *guards* adjuntos en la rama `hotpatch/guards` |
 | `attach <dir> --route` | Adjunta en caliente un *guard* ya admitido a una ruta de un servidor en ejecución |
 | `alerts` | Lista las alertas registradas |
 | `release` | Libera un módulo en cuarentena (requiere `--yes`) |
@@ -203,7 +261,7 @@ Lo utilizan el sintetizador postmortem, el explicador del monitor y el revisor d
 Como `rustc` compila código Rust propuesto por la LLM antes de ejecutar `admit()`, `build_guard_crate` endurece la compilación:
 
 - valida `guard_name` (`^[a-z][a-z0-9-]{1,40}$`) antes de tocar el disco;
-- genera un `Cargo.toml` fijo (únicamente `wit-bindgen` y `serde_json`, sin `build.rs`);
+- genera un `Cargo.toml` y un `Cargo.lock` fijos (únicamente `wit-bindgen` y `serde_json`, sin `build.rs`) y compila con `--locked --offline`;
 - limpia las variables de entorno con claves de API de LLMs;
 - rechaza macros de inclusión del host (`include_str!`, `include_bytes!`, `include!`, `env!`, `option_env!`, `#[path]`).
 
@@ -233,6 +291,7 @@ Los componentes invitados corren sin herencia WASI de sistema de archivos, red n
 |---|---|
 | `src/` | El host: `app/` (`ModuleHost` provider y servicio desacoplado), `runtime/` (adaptador Wasmtime), admisión, monitor, postmortem, remediación, escudo, servidor HTTP y proveedores LLM (`llm/`, `ollama.rs`) |
 | `wit/modwarden.wit` | Interfaz Wasm: una interfaz por capacidad (`net`, `kv`, `log`) y la función exportada `run(input) -> result<string, string>` |
+| `guards/` | [Normas de código](guards/CODE_RULES.md) exigidas a los *guards* sintetizados |
 | `guests/` | Módulos Wasm: `hello` y `profile` (endpoints intencionalmente vulnerables), `_template`, y módulos de prueba y demo (`exfil`, `fetcher`, `membomb`, `spin`, `undeclared`) |
 | `tests/` | Pruebas de integración unificadas, incluyendo la suite contra *prompt injection* y el *fuzzer* determinista de contratos |
 | `demo/` | Scripts en PowerShell y Bash para las demos en vivo y sin conexión |

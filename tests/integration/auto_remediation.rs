@@ -3,7 +3,9 @@ use crate::common;
 use modwarden::admission::admit;
 use modwarden::admission::review::{FakeReviewer, Verdict};
 use modwarden::admission::store::AdmissionStore;
+use modwarden::bundle::{list_bundle_dirs, read_bundle};
 use modwarden::events::MemorySink;
+use modwarden::hash::sha256_hex;
 use modwarden::monitor::{Monitor, DEFAULT_BASELINE_RUNS};
 use modwarden::postmortem::{
     MaliciousPostmortem, PostmortemArtifact, PostmortemContext, PostmortemSynthesizer,
@@ -75,6 +77,16 @@ async fn start_auto_server(
     handler_dir: &Path,
     synthesizer: Arc<dyn PostmortemSynthesizer>,
 ) -> (String, RemediationController) {
+    start_publishing_server(state_dir, guards_dir, handler_dir, synthesizer, None).await
+}
+
+async fn start_publishing_server(
+    state_dir: &TempDir,
+    guards_dir: &TempDir,
+    handler_dir: &Path,
+    synthesizer: Arc<dyn PostmortemSynthesizer>,
+    outbox: Option<PathBuf>,
+) -> (String, RemediationController) {
     let rt = Arc::new(
         Runtime::new(RuntimeConfig {
             state_dir: state_dir.path().to_path_buf(),
@@ -97,6 +109,7 @@ async fn start_auto_server(
             wit_dir: root.join("wit"),
             guards_dir: guards_dir.path().to_path_buf(),
             target_dir: Some(root.join("guests").join("target")),
+            outbox,
         },
         &monitor,
         rt.clone(),
@@ -267,7 +280,7 @@ async fn rejected_auto_postmortem_does_not_loop_per_request() {
     drop(controller);
     assert_eq!(
         counting_malicious.call_count(),
-        1,
+        modwarden::postmortem::SYNTHESIS_ATTEMPTS,
         "rejected postmortem for (rule, version) must not re-invoke LLM per request"
     );
 }
@@ -384,4 +397,52 @@ async fn a_guard_for_a_replaced_handler_is_not_attached() {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn only_an_attached_guard_reaches_the_outbox() {
+    for (synthesizer, expected) in [
+        (Arc::new(SpecGuardPostmortem) as Arc<dyn PostmortemSynthesizer>, 1),
+        (Arc::new(MaliciousPostmortem), 0),
+    ] {
+        let state_dir = TempDir::new().unwrap();
+        let mod_tmp = TempDir::new().unwrap();
+        let guards_tmp = TempDir::new().unwrap();
+        let outbox = TempDir::new().unwrap();
+        seed_demo_hello_kv(state_dir.path()).unwrap();
+        let hello_dir = stage_hello(&mod_tmp);
+        let store = AdmissionStore::open(state_dir.path()).unwrap();
+        admit(&hello_dir, &FakeReviewer(Verdict::Approve), &store, false).unwrap();
+
+        let (base_url, controller) = start_publishing_server(
+            &state_dir,
+            &guards_tmp,
+            &hello_dir,
+            synthesizer,
+            Some(outbox.path().to_path_buf()),
+        )
+        .await;
+        let url = format!("{base_url}/hello");
+        tokio::task::spawn_blocking(move || {
+            let _ = ureq::post(&url)
+                .set("Content-Type", "application/json")
+                .send_string(r#"{"name":"{{kv:secret:api_token}}"}"#);
+        })
+        .await
+        .unwrap();
+        // Waits for the worker to finish the incident.
+        tokio::task::spawn_blocking(move || drop(controller))
+            .await
+            .unwrap();
+
+        let bundles = list_bundle_dirs(outbox.path()).unwrap();
+        assert_eq!(bundles.len(), expected);
+        for dir in bundles {
+            let bundle = read_bundle(&dir).unwrap();
+            let handler_wasm = std::fs::read(hello_dir.join("module.wasm")).unwrap();
+            assert_eq!(bundle.patch.route, "POST /hello");
+            assert_eq!(bundle.patch.handler_sha256, sha256_hex(&handler_wasm));
+            assert!(bundle.cases.len() >= 2);
+        }
+    }
 }

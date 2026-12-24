@@ -16,6 +16,10 @@ pub struct LoadedModule {
     pub route: Option<RouteSpec>,
     /// Where the module was loaded from; remediation reads the handler source here.
     pub source_dir: PathBuf,
+    /// Identifies the propagated patch a guard came from, so it can be detached with it.
+    pub origin: Option<String>,
+    /// A followed guard may only refuse a request, never change it.
+    pub must_be_pure: bool,
     artifact: Arc<dyn Any + Send + Sync>,
 }
 
@@ -35,6 +39,8 @@ impl LoadedModule {
             sha256: sha256.into(),
             route: None,
             source_dir: PathBuf::new(),
+            origin: None,
+            must_be_pure: false,
             artifact,
         }
     }
@@ -46,6 +52,12 @@ impl LoadedModule {
 
     pub fn with_source_dir(mut self, dir: PathBuf) -> Self {
         self.source_dir = dir;
+        self
+    }
+
+    pub fn with_origin(mut self, origin: impl Into<String>, must_be_pure: bool) -> Self {
+        self.origin = Some(origin.into());
+        self.must_be_pure = must_be_pure;
         self
     }
 
