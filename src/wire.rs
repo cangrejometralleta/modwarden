@@ -3,16 +3,7 @@ use serde::{Deserialize, Serialize};
 // The Wire Contract: open this file to see every HTTP request and response shape.
 // Imports no HTTP framework and no Wasmtime types.
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct HelloBody {
-    pub name: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct HelloView {
-    pub greeting: String,
-}
+// Business endpoints have no DTO here: their bodies belong to the guest that serves the route.
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct HealthView {

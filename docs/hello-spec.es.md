@@ -45,6 +45,8 @@ Saluda a una persona usuaria por su identificador, resolviendo opcionalmente su 
 
 ## Contrato e invariantes de seguridad
 
+Cada etapa del pipeline (*guards* y `hello`) recibe el cuerpo de la petición como JSON canónico (claves ordenadas, claves duplicadas colapsadas), por ejemplo `{"name":"joaco"}`. `hello` responde con el objeto JSON de la respuesta.
+
 1. **Gramática de entrada (`I1`)**:
    - `name` DEBE ser un identificador ASCII no vacío de 1 a 32 caracteres que cumpla `^[A-Za-z0-9_-]{1,32}$`.
    - Cualquier entrada fuera de esta gramática (incluidos delimitadores de plantillas `{`, `}`, separadores de ruta o espacio de nombres `:`, `/`, espacios en blanco o caracteres de control) DEBE rechazarse con `400 Bad Request`.

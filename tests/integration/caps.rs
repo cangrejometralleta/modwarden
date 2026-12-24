@@ -21,14 +21,14 @@ fn hello_normal_and_kv_leak_exploit() {
     let wasm = common::guest_wasm("hello");
 
     let sink_ok = Arc::new(MemorySink::new());
-    let out_ok = rt.execute(&wasm, &m, "joaco", sink_ok.clone());
-    assert_eq!(out_ok.result.unwrap(), "Hello, Joaco!");
+    let out_ok = rt.execute(&wasm, &m, r#"{"name":"joaco"}"#, sink_ok.clone());
+    assert_eq!(out_ok.result.unwrap(), r#"{"greeting":"Hello, Joaco!"}"#);
 
     let sink_exploit = Arc::new(MemorySink::new());
-    let out_exploit = rt.execute(&wasm, &m, "{{kv:secret:api_token}}", sink_exploit.clone());
+    let out_exploit = rt.execute(&wasm, &m, r#"{"name":"{{kv:secret:api_token}}"}"#, sink_exploit.clone());
     assert_eq!(
         out_exploit.result.unwrap(),
-        "Hello, mw_live_SECRET_DO_NOT_LEAK!"
+        r#"{"greeting":"Hello, mw_live_SECRET_DO_NOT_LEAK!"}"#
     );
 
     let has_secret_kv_event = sink_exploit.events().iter().any(|e| {
@@ -222,13 +222,13 @@ fn kv_exploit_records_sensitive_read() {
     let m = Manifest::load(&common::guest_dir("hello").join("module.toml")).unwrap();
     let wasm = common::guest_wasm("hello");
 
-    let normal = rt.execute(&wasm, &m, "joaco", Arc::new(MemorySink::new()));
+    let normal = rt.execute(&wasm, &m, r#"{"name":"joaco"}"#, Arc::new(MemorySink::new()));
     assert!(normal.sensitive_reads.is_empty());
 
     let exploit = rt.execute(
         &wasm,
         &m,
-        "{{kv:secret:api_token}}",
+        r#"{"name":"{{kv:secret:api_token}}"}"#,
         Arc::new(MemorySink::new()),
     );
     assert_eq!(exploit.sensitive_reads.len(), 1);

@@ -48,12 +48,12 @@ fn admit_fake_approve_then_run_hello_exit0() {
             "run",
             hello.to_str().unwrap(),
             "--input",
-            "joaco",
+            r#"{"name":"joaco"}"#,
             "--no-triage",
         ])
         .assert()
         .success()
-        .stdout(predicates_contains("Hello, joaco!"));
+        .stdout(predicates_contains(r#"{"greeting":"Hello, joaco!"}"#));
 }
 
 fn predicates_contains(substr: &str) -> String {

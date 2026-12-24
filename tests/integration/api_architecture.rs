@@ -5,6 +5,7 @@ use modwarden::admission::review::{FakeReviewer, Verdict};
 use modwarden::admission::store::AdmissionStore;
 use modwarden::app::providers::{LoadedModule, ModuleHost};
 use modwarden::app::service::{PipelineHandle, PipelineService};
+use modwarden::app::validation::canonicalize_object;
 use modwarden::app::status::{
     read_fault_status, STATUS_BAD_REQUEST, STATUS_FORBIDDEN, STATUS_INTERNAL_ERROR,
     STATUS_NOT_FOUND, STATUS_SERVICE_UNAVAILABLE,
@@ -108,6 +109,24 @@ fn pipeline_door_libretto_runs_without_http_server_and_refuses_unknown_routes() 
     );
     assert_eq!(hello_resp.status, 200);
     assert_eq!(hello_resp.body["greeting"], "Hello, Joaco!");
+
+    // Wrong body shapes are refused by the guest, never a 5xx
+    for bad in [
+        r#"{}"#,
+        r#"{"name":1}"#,
+        r#"{"name":{"a":"b"}}"#,
+        r#"{"name":"joaco","x":1}"#,
+    ] {
+        let resp = dispatch_libretto(
+            &libretto,
+            Request {
+                method: "POST".to_string(),
+                path: "/hello".to_string(),
+                body: bad.as_bytes().to_vec(),
+            },
+        );
+        assert_eq!(resp.status, 400, "{bad}");
+    }
 
     // 2. Unknown route answers 404 JSON {"error": "route not found"}
     let unknown_resp = dispatch_libretto(
@@ -295,4 +314,13 @@ fn pipeline_service_refuses_wrong_roles_and_unadmitted_modules_through_provider(
         .replace_admitted_handler(Path::new("mods/guard-1"))
         .unwrap_err();
     assert_eq!(read_fault_status(&guard_as_handler), STATUS_BAD_REQUEST);
+}
+
+#[test]
+fn canonical_body_collapses_duplicate_keys_and_sorts_them() {
+    assert_eq!(
+        canonicalize_object(r#"{"name":"a:b", "display_name":"x", "name":"joaco"}"#).unwrap(),
+        r#"{"display_name":"x","name":"joaco"}"#
+    );
+    assert!(canonicalize_object("[1]").is_err());
 }

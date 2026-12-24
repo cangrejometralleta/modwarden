@@ -18,8 +18,8 @@ fn hello_runs_and_emits_finished() {
     let wasm = common::guest_wasm("hello");
     let sink = Arc::new(MemorySink::new());
 
-    let out = rt.execute(&wasm, &m, "joaco", sink.clone());
-    assert_eq!(out.result.unwrap(), "Hello, joaco!");
+    let out = rt.execute(&wasm, &m, r#"{"name":"joaco"}"#, sink.clone());
+    assert_eq!(out.result.unwrap(), r#"{"greeting":"Hello, joaco!"}"#);
 
     let events = sink.events();
     assert!(!events.is_empty());
@@ -98,10 +98,10 @@ fn every_run_has_unique_run_id_on_all_events() {
     let wasm = common::guest_wasm("hello");
 
     let sink1 = Arc::new(MemorySink::new());
-    let out1 = rt.execute(&wasm, &m, "a", sink1.clone());
+    let out1 = rt.execute(&wasm, &m, r#"{"name":"a"}"#, sink1.clone());
 
     let sink2 = Arc::new(MemorySink::new());
-    let out2 = rt.execute(&wasm, &m, "b", sink2.clone());
+    let out2 = rt.execute(&wasm, &m, r#"{"name":"b"}"#, sink2.clone());
 
     assert_ne!(out1.run_id, out2.run_id);
     for e in sink1.events() {
@@ -123,7 +123,7 @@ fn hello_reports_peak_memory() {
     let wasm = common::guest_wasm("hello");
     let sink = Arc::new(MemorySink::new());
 
-    let out = rt.execute(&wasm, &m, "joaco", sink.clone());
+    let out = rt.execute(&wasm, &m, r#"{"name":"joaco"}"#, sink.clone());
     assert!(out.result.is_ok());
 
     assert!(matches!(

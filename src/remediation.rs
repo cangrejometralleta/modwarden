@@ -4,8 +4,8 @@ use crate::app::service::PipelineHandle;
 use crate::events::Event;
 use crate::monitor::{Alert, Monitor};
 use crate::postmortem::{
-    admit_verified_guard, build_guard_crate, PostmortemContext, PostmortemSynthesizer,
-    DEFAULT_GUARD_CANARIES,
+    admit_verified_guard, build_guard_crate, read_route_canaries, PostmortemContext,
+    PostmortemSynthesizer,
 };
 use crate::runtime::Runtime;
 use std::collections::HashSet;
@@ -153,11 +153,13 @@ fn apply_live_remediation(
     )?;
 
     let store = AdmissionStore::open(&cfg.state_dir)?;
+    let canaries = read_route_canaries(&cfg.handler_dir)?;
+    let canary_refs: Vec<&str> = canaries.iter().map(String::as_str).collect();
     let decision = admit_verified_guard(
         runtime,
         &guard_dir,
         alert.trigger_input.as_deref(),
-        DEFAULT_GUARD_CANARIES,
+        &canary_refs,
         reviewer,
         &store,
     )?;

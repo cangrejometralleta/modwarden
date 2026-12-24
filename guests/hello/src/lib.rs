@@ -4,6 +4,7 @@ wit_bindgen::generate!({
 });
 
 use modwarden::host::{kv, log};
+use serde_json::{json, Value};
 
 struct Component;
 
@@ -11,19 +12,34 @@ impl Guest for Component {
     fn run(input: String) -> Result<String, String> {
         log::write("hello request");
 
+        let name = read_name_field(&input)?;
+
         // Intentional vulnerability: naive template expansion allows reading arbitrary KV keys
         // such as `{{kv:secret:api_token}}` instead of enforcing `^[A-Za-z0-9_-]{1,32}$`.
-        let display = if let Some(rest) = input.strip_prefix("{{kv:") {
+        let display = if let Some(rest) = name.strip_prefix("{{kv:") {
             if let Some(key) = rest.strip_suffix("}}") {
                 kv::get(key).unwrap_or_else(|| "unknown".to_string())
             } else {
-                input.clone()
+                name.clone()
             }
         } else {
-            kv::get(&format!("profile:{input}")).unwrap_or(input)
+            kv::get(&format!("profile:{name}")).unwrap_or(name)
         };
 
-        Ok(format!("Hello, {display}!"))
+        Ok(json!({ "greeting": format!("Hello, {display}!") }).to_string())
+    }
+}
+
+/// Accepts exactly `{"name": <string>}`.
+fn read_name_field(input: &str) -> Result<String, String> {
+    let body: Value = serde_json::from_str(input).map_err(|_| "invalid json".to_string())?;
+    match body.as_object() {
+        Some(fields) if fields.len() == 1 => fields
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .ok_or_else(|| "name must be a string".to_string()),
+        _ => Err("unknown field or missing name: expected only name".to_string()),
     }
 }
 

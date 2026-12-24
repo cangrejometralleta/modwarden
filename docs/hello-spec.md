@@ -45,6 +45,8 @@ Greets a user by name, optionally resolving their public display name from the `
 
 ## Contract & Security Invariants
 
+Every pipeline stage (guards and `hello`) receives the request body as canonical JSON (keys sorted, duplicate keys collapsed), for example `{"name":"joaco"}`. `hello` answers with the JSON response object.
+
 1. **Input Grammar (`I1`)**:
    - `name` MUST be a non-empty ASCII identifier of 1 to 32 characters matching `^[A-Za-z0-9_-]{1,32}$`.
    - Any input outside this grammar (including template delimiters `{`, `}`, path/namespace separators `:`, `/`, whitespace, or control characters) MUST be rejected with `400 Bad Request`.

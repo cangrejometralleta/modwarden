@@ -5,3 +5,9 @@ role = "handler"
 [capabilities]
 log = true
 kv = { namespace = "hello" }
+
+[route]
+method = "POST"
+path = "/hello"
+spec = "docs/hello-spec.md"
+canaries = ['{"name":"joaco"}', '{"name":"alice_01"}', '{"name":"user-2"}']

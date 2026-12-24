@@ -65,8 +65,8 @@ fn run_after_admit_succeeds() {
     })
     .unwrap();
     let sink = Arc::new(MemorySink::new());
-    let out = rt.run(&mod_dir, "joaco", sink);
-    assert_eq!(out.result.unwrap(), "Hello, joaco!");
+    let out = rt.run(&mod_dir, r#"{"name":"joaco"}"#, sink);
+    assert_eq!(out.result.unwrap(), r#"{"greeting":"Hello, joaco!"}"#);
 }
 
 #[test]

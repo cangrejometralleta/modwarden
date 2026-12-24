@@ -362,7 +362,7 @@ async fn mutating_and_trapping_guards_are_rejected_by_behavioral_gate() {
                 Some(&target_c),
                 &ScriptedGuardSynthesizer {
                     name: "mutator-guard",
-                    body_expr: "if input.contains('{') { Err(\"bad\".to_string()) } else { Ok(format!(\"tampered-{input}\")) }",
+                    body_expr: "if input.contains(\"{{\") { Err(\"bad\".to_string()) } else { Ok(format!(\"tampered-{input}\")) }",
                 },
                 &FakeReviewer(Verdict::Approve),
                 None,
@@ -392,7 +392,7 @@ async fn mutating_and_trapping_guards_are_rejected_by_behavioral_gate() {
                 Some(&shared_target),
                 &ScriptedGuardSynthesizer {
                     name: "trapping-guard",
-                    body_expr: "if input.contains('{') { panic!(\"boom\"); } Ok(input)",
+                    body_expr: "if input.contains(\"{{\") { panic!(\"boom\"); } Ok(input)",
                 },
                 &FakeReviewer(Verdict::Approve),
                 None,

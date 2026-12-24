@@ -1,13 +1,14 @@
 use crate::app::answers::answer_with;
 use crate::app::service::{PipelineService, PipelineState};
 use crate::app::status::STATUS_OK;
-use crate::app::validation::read_json_body;
-use crate::faults::{report_missing_record, Fault};
+use crate::app::validation::{read_canonical_object, read_json_body};
+use crate::faults::{report_missing_record, report_unexpected_fault, Fault};
 use crate::transport::{Libretto, Request, Route};
 use crate::wire::{
-    AttachGuardBody, AttachGuardView, HealthView, HelloBody, HelloView, PipelineGuardView,
+    AttachGuardBody, AttachGuardView, HealthView, PipelineGuardView,
     PipelineHandlerView, PipelineView, ReplaceHandlerBody, ReplaceHandlerView,
 };
+use serde_json::Value;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -74,10 +75,9 @@ impl PipelineDoor {
     }
 
     /// Greets a caller through the active Wasm guard-and-handler chain.
-    pub fn greet_hello_caller(&self, req: Request) -> Result<HelloView, Fault> {
-        let body: HelloBody = read_json_body(&req)?;
-        let greeting = self.service.greet_hello_caller(&body.name)?;
-        Ok(HelloView { greeting })
+    pub fn greet_hello_caller(&self, req: Request) -> Result<Value, Fault> {
+        let body = read_canonical_object(&req)?;
+        read_guest_object(&self.service.greet_hello_caller(&body)?)
     }
 
     /// Shows administrative metadata for the active handler and attached guards.
@@ -114,6 +114,14 @@ impl PipelineDoor {
     pub fn refuse_unknown_route(&self, _req: Request) -> Result<(), Fault> {
         Err(report_missing_record(UNKNOWN_ROUTE_REASON))
     }
+}
+
+/// A handler answers with a JSON object; anything else is a broken guest.
+fn read_guest_object(output: &str) -> Result<Value, Fault> {
+    serde_json::from_str::<Value>(output)
+        .ok()
+        .filter(Value::is_object)
+        .ok_or_else(report_unexpected_fault)
 }
 
 fn render_pipeline_view(state: PipelineState) -> PipelineView {
