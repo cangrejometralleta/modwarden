@@ -1,47 +1,50 @@
-use crate::admission::store::AdmissionStore;
-use crate::events::{EventSink, MemorySink};
-use crate::faults::{
-    refuse_forbidden_module, refuse_invalid_input, report_unexpected_fault, Fault,
-};
+use crate::app::providers::{LoadedModule, ModuleHost};
+use crate::faults::{refuse_invalid_input, Fault};
 use crate::manifest::ModuleRole;
-use crate::monitor::{Monitor, RunObservation};
-use crate::runtime::{PreparedModule, RunError, RunOutcome, Runtime};
 use std::path::Path;
 use std::sync::{Arc, RwLock};
 
-#[derive(Clone)]
+pub const INITIAL_PIPELINE_VERSION: u64 = 1;
+pub const GUARD_ROLE_REQUIRED: &str = "only role = \"guard\" modules can be attached";
+pub const HANDLER_ROLE_REQUIRED: &str =
+    "only role = \"handler\" modules can replace the primary handler";
+
+/// Immutable stage snapshot swapped atomically on live pipeline updates.
+#[derive(Debug, Clone)]
 pub struct PipelineSnapshot {
     pub version: u64,
-    pub guards: Vec<Arc<PreparedModule>>,
-    pub handler: Arc<PreparedModule>,
+    pub guards: Vec<LoadedModule>,
+    pub handler: LoadedModule,
 }
 
+/// Copy-on-write stage table holding the active `[guards...] -> handler` generation.
 pub struct PipelineHandle {
     inner: RwLock<Arc<PipelineSnapshot>>,
-    store: AdmissionStore,
 }
 
 impl PipelineHandle {
-    pub fn new(handler: Arc<PreparedModule>, store: AdmissionStore) -> Self {
+    /// Opens generation 1 around an admitted primary handler.
+    pub fn new(handler: impl Into<LoadedModule>) -> Self {
+        let snap = PipelineSnapshot {
+            version: INITIAL_PIPELINE_VERSION,
+            guards: Vec::new(),
+            handler: handler.into(),
+        };
         Self {
-            inner: RwLock::new(Arc::new(PipelineSnapshot {
-                version: 1,
-                guards: Vec::new(),
-                handler,
-            })),
-            store,
+            inner: RwLock::new(Arc::new(snap)),
         }
     }
 
+    /// Clones the active snapshot pointer without blocking concurrent readers.
     pub fn snapshot(&self) -> Arc<PipelineSnapshot> {
         self.inner.read().unwrap().clone()
     }
 
-    pub fn prepend_guard(&self, guard: Arc<PreparedModule>) -> Result<u64, Fault> {
-        if guard.manifest.role != ModuleRole::Guard {
-            return Err(refuse_invalid_input(
-                "only role = \"guard\" modules can be attached",
-            ));
+    /// Atomically prepends a guard module in front of the active stage.
+    pub fn prepend_guard(&self, guard: impl Into<LoadedModule>) -> Result<u64, Fault> {
+        let guard = guard.into();
+        if guard.role != ModuleRole::Guard {
+            return Err(refuse_invalid_input(GUARD_ROLE_REQUIRED));
         }
 
         let mut writer = self.inner.write().unwrap();
@@ -58,8 +61,22 @@ impl PipelineHandle {
         Ok(next_version)
     }
 
-    pub fn is_quarantined(&self, wasm_sha256: &str) -> bool {
-        self.store.is_quarantined(wasm_sha256)
+    /// Atomically swaps the primary handler and clears prior hot-patch guards.
+    pub fn replace_handler(&self, handler: impl Into<LoadedModule>) -> Result<u64, Fault> {
+        let handler = handler.into();
+        if handler.role != ModuleRole::Handler {
+            return Err(refuse_invalid_input(HANDLER_ROLE_REQUIRED));
+        }
+
+        let mut writer = self.inner.write().unwrap();
+        let next_version = writer.version + 1;
+
+        *writer = Arc::new(PipelineSnapshot {
+            version: next_version,
+            guards: Vec::new(),
+            handler,
+        });
+        Ok(next_version)
     }
 }
 
@@ -81,12 +98,10 @@ pub struct GuardState {
     pub quarantined: bool,
 }
 
-/// Application service orchestrating Wasm pipeline execution and zero-downtime guard attachment.
+/// Application service orchestrating `[guards...] -> handler` runs and zero-downtime module swaps.
 pub struct PipelineService {
-    pub runtime: Arc<Runtime>,
+    pub host: Arc<dyn ModuleHost>,
     pub pipeline: Arc<PipelineHandle>,
-    pub monitor: Arc<Monitor>,
-    pub sink: Arc<dyn EventSink>,
 }
 
 impl PipelineService {
@@ -96,8 +111,8 @@ impl PipelineService {
         let active_guards = snap
             .guards
             .iter()
-            .filter(|g| !self.pipeline.is_quarantined(&g.wasm_sha256))
-            .map(|g| g.manifest.name.clone())
+            .filter(|g| !self.host.check_quarantined(&g.sha256))
+            .map(|g| g.name.clone())
             .collect();
         (snap.version, active_guards)
     }
@@ -108,94 +123,58 @@ impl PipelineService {
         let guards = snap
             .guards
             .iter()
-            .map(|g| GuardState {
-                name: g.manifest.name.clone(),
-                version: g.manifest.version.clone(),
-                sha256: g.wasm_sha256.clone(),
-                quarantined: self.pipeline.is_quarantined(&g.wasm_sha256),
-            })
+            .map(|g| self.format_guard_state(g))
             .collect();
 
         PipelineState {
             version: snap.version,
-            handler_name: snap.handler.manifest.name.clone(),
-            handler_version: snap.handler.manifest.version.clone(),
-            handler_sha256: snap.handler.wasm_sha256.clone(),
+            handler_name: snap.handler.name.clone(),
+            handler_version: snap.handler.version.clone(),
+            handler_sha256: snap.handler.sha256.clone(),
             guards,
         }
     }
 
-    /// Runs the active `[guards...] -> handler` Wasm chain for a caller name.
+    /// Runs the active `[guards...] -> handler` chain for a caller name.
     pub fn greet_hello_caller(&self, raw_name: &str) -> Result<String, Fault> {
         let snap = self.pipeline.snapshot();
-        let sanitized = self.run_active_guards(&snap, raw_name)?;
-        self.run_primary_handler(&snap.handler, &sanitized, raw_name)
+        let sanitized = self.run_guard_chain(&snap.guards, raw_name)?;
+        self.host.run_module(&snap.handler, &sanitized, raw_name)
     }
 
-    /// Precompiles an admitted guard off the lock and atomically prepends it to the live pipeline.
+    /// Loads an admitted guard off the lock and atomically prepends it to the live pipeline.
     pub fn attach_admitted_guard(&self, module_dir: &Path) -> Result<(u64, String), Fault> {
-        let guard = self.runtime.load_admitted(module_dir).map_err(|err| match err {
-            RunError::NotAdmitted(msg) => refuse_forbidden_module(msg),
-            other => refuse_invalid_input(other.to_string()),
-        })?;
-
-        let guard_name = guard.manifest.name.clone();
+        let guard = self.host.load_module(module_dir)?;
+        let guard_name = guard.name.clone();
         let version = self.pipeline.prepend_guard(guard)?;
         Ok((version, guard_name))
     }
 
-    fn run_active_guards(&self, snap: &PipelineSnapshot, raw_name: &str) -> Result<String, Fault> {
+    /// Loads an admitted handler off the lock and atomically replaces the primary handler.
+    pub fn replace_admitted_handler(&self, module_dir: &Path) -> Result<(u64, String), Fault> {
+        let handler = self.host.load_module(module_dir)?;
+        let handler_name = handler.name.clone();
+        let version = self.pipeline.replace_handler(handler)?;
+        Ok((version, handler_name))
+    }
+
+    fn run_guard_chain(&self, guards: &[LoadedModule], raw_name: &str) -> Result<String, Fault> {
         let mut current = raw_name.to_string();
-        for guard in &snap.guards {
-            if self.pipeline.is_quarantined(&guard.wasm_sha256) {
+        for guard in guards {
+            if self.host.check_quarantined(&guard.sha256) {
                 continue;
             }
-            let outcome = self.execute_and_audit(guard, &current, raw_name);
-            current = match outcome.result {
-                Ok(next) => next,
-                Err(RunError::Guest(reason)) => return Err(refuse_invalid_input(reason)),
-                Err(err) => return Err(refuse_invalid_input(err.to_string())),
-            };
+            current = self.host.run_module(guard, &current, raw_name)?;
         }
         Ok(current)
     }
 
-    fn run_primary_handler(
-        &self,
-        handler: &PreparedModule,
-        input: &str,
-        raw_name: &str,
-    ) -> Result<String, Fault> {
-        let outcome = self.execute_and_audit(handler, input, raw_name);
-        match outcome.result {
-            Ok(greeting) => Ok(greeting),
-            Err(RunError::Guest(reason)) => Err(refuse_invalid_input(reason)),
-            Err(_) => Err(report_unexpected_fault()),
+    fn format_guard_state(&self, guard: &LoadedModule) -> GuardState {
+        GuardState {
+            name: guard.name.clone(),
+            version: guard.version.clone(),
+            sha256: guard.sha256.clone(),
+            quarantined: self.host.check_quarantined(&guard.sha256),
         }
-    }
-
-    fn execute_and_audit(
-        &self,
-        module: &PreparedModule,
-        input: &str,
-        trigger_input: &str,
-    ) -> RunOutcome {
-        let run_sink = Arc::new(MemorySink::new());
-        let outcome = self.runtime.execute_prepared(module, input, run_sink.clone());
-
-        let events = run_sink.events();
-        for ev in &events {
-            self.sink.emit(ev.clone());
-        }
-        self.monitor.observe(&RunObservation {
-            module: &module.manifest.name,
-            role: module.manifest.role,
-            wasm_sha256: &module.wasm_sha256,
-            trigger_input: Some(trigger_input),
-            events: &events,
-            output: outcome.result.as_ref().ok().map(String::as_str),
-            sensitive_reads: &outcome.sensitive_reads,
-        });
-        outcome
     }
 }

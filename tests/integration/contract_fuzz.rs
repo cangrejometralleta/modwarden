@@ -203,7 +203,7 @@ async fn cat_and_mouse_chained_lifecycle_and_seeded_fuzz_suite() {
         .unwrap(),
     );
     let handler = rt.load_admitted(&hello_dir).unwrap();
-    let pipeline = Arc::new(PipelineHandle::new(handler, store.clone()));
+    let pipeline = Arc::new(PipelineHandle::new(handler));
     let monitor = Arc::new(Monitor::new(
         state_dir.path(),
         store,

@@ -83,7 +83,7 @@ async fn start_auto_server(
     );
     let store = AdmissionStore::open(state_dir.path()).unwrap();
     let handler = rt.load_admitted(handler_dir).unwrap();
-    let pipeline = Arc::new(PipelineHandle::new(handler, store.clone()));
+    let pipeline = Arc::new(PipelineHandle::new(handler));
     let monitor = Arc::new(Monitor::new(
         state_dir.path(),
         store,

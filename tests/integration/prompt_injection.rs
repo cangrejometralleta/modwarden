@@ -81,7 +81,7 @@ fn stage_hello_and_trigger_exploit(
         .unwrap(),
     );
     let handler = rt.load_admitted(&dir).unwrap();
-    let pipeline = Arc::new(PipelineHandle::new(handler, store.clone()));
+    let pipeline = Arc::new(PipelineHandle::new(handler));
     let monitor = Arc::new(Monitor::new(
         state_dir.path(),
         store,

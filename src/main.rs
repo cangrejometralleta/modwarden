@@ -416,7 +416,7 @@ fn run_cli(cli: Cli) -> anyhow::Result<ExitCode> {
             })?);
             let store = AdmissionStore::open(&cli.state)?;
             let handler = rt.load_admitted(&handler_dir)?;
-            let pipeline = Arc::new(PipelineHandle::new(handler, store.clone()));
+            let pipeline = Arc::new(PipelineHandle::new(handler));
             let monitor = Arc::new(Monitor::new(&cli.state, store, DEFAULT_BASELINE_RUNS));
             let sink = Arc::new(JsonlSink::open(&cli.state.join("events.jsonl"))?);
 

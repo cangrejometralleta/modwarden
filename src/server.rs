@@ -6,6 +6,7 @@ use crate::events::EventSink;
 use crate::faults::INTERNAL_REASON;
 use crate::handler::PipelineDoor;
 use crate::monitor::Monitor;
+use crate::runtime::host_wasm::WasmModuleHost;
 use crate::runtime::Runtime;
 use crate::transport::{Libretto, Request as TransportRequest, Response as TransportResponse, MAX_BODY_BYTES};
 use crate::wire::FailureView;
@@ -25,13 +26,16 @@ pub struct ServerState {
     pub sink: Arc<dyn EventSink>,
 }
 
-/// Builds an `axum::Router` from `ServerState` by wiring `PipelineService` -> `PipelineDoor` -> `Libretto`.
+/// Builds an `axum::Router` from `ServerState` by wiring `WasmModuleHost` -> `PipelineService` -> `PipelineDoor`.
 pub fn router(state: Arc<ServerState>) -> Router {
-    let service = Arc::new(PipelineService {
+    let host = Arc::new(WasmModuleHost {
         runtime: state.runtime.clone(),
-        pipeline: state.pipeline.clone(),
         monitor: state.monitor.clone(),
         sink: state.sink.clone(),
+    });
+    let service = Arc::new(PipelineService {
+        host,
+        pipeline: state.pipeline.clone(),
     });
     let door = PipelineDoor { service };
     serve_libretto(door.declare_pipeline_routes())

@@ -1,4 +1,5 @@
 pub mod caps;
+pub mod host_wasm;
 
 use crate::admission::store::AdmissionStore;
 use crate::events::{
@@ -51,7 +52,8 @@ pub enum RunError {
 pub struct PreparedModule {
     pub manifest: Manifest,
     pub wasm_sha256: String,
-    pub component: Component,
+    #[allow(dead_code)]
+    pub(crate) component: Component,
     module_pre: ModulePre<HostState>,
 }
 
@@ -199,6 +201,10 @@ impl Runtime {
             }
         };
         self.execute_prepared_with_id(&prepared, input, sink, run_id)
+    }
+
+    pub fn is_quarantined(&self, wasm_sha256: &str) -> bool {
+        self.store.is_quarantined(wasm_sha256)
     }
 
     pub fn load_admitted(&self, module_dir: &Path) -> Result<Arc<PreparedModule>, RunError> {
