@@ -175,6 +175,9 @@ fn openapi_spec_files_exist_and_document_all_declared_routes() {
             "ReplaceHandlerView:",
             "FailureView:",
             "1048576",
+            "/profile:",
+            "ProfileView:",
+            "RoutePipelineView:",
         ] {
             assert!(
                 spec.contains(required_token),
@@ -184,6 +187,9 @@ fn openapi_spec_files_exist_and_document_all_declared_routes() {
     }
     assert!(after.contains("additionalProperties: false"));
     assert!(after.contains("^[A-Za-z0-9_-]{1,32}$"));
+    assert!(after.contains("ProfileBody:"));
+    // Display names may contain spaces.
+    assert!(!after.contains("^Hello, [A-Za-z0-9_-]{1,64}!$"));
 }
 
 #[tokio::test]
@@ -194,9 +200,11 @@ async fn cat_and_mouse_chained_lifecycle_and_seeded_fuzz_suite() {
     seed_demo_hello_kv(state_dir.path()).unwrap();
 
     let hello_dir = stage_guest("hello", "hello", &mod_tmp, "hello");
+    let profile_dir = stage_guest("profile", "profile", &mod_tmp, "profile");
     let unadmitted_dir = stage_guest("_template", "guard-template", &mod_tmp, "unadmitted");
     let store = AdmissionStore::open(state_dir.path()).unwrap();
     admit(&hello_dir, &FakeReviewer(Verdict::Approve), &store, false).unwrap();
+    admit(&profile_dir, &FakeReviewer(Verdict::Approve), &store, false).unwrap();
 
     let rt = Arc::new(
         Runtime::new(RuntimeConfig {
@@ -204,8 +212,11 @@ async fn cat_and_mouse_chained_lifecycle_and_seeded_fuzz_suite() {
         })
         .unwrap(),
     );
-    let handler = rt.load_admitted(&hello_dir).unwrap();
-    let table = Arc::new(PipelineTable::open(vec![handler.into()]).unwrap());
+    let handlers = [&hello_dir, &profile_dir]
+        .into_iter()
+        .map(|dir| rt.load_admitted(dir).unwrap().into())
+        .collect();
+    let table = Arc::new(PipelineTable::open(handlers).unwrap());
     let monitor = Arc::new(Monitor::new(
         state_dir.path(),
         store,
@@ -235,7 +246,10 @@ async fn cat_and_mouse_chained_lifecycle_and_seeded_fuzz_suite() {
         let h1_json: Value = serde_json::from_slice(&h1.body).unwrap();
         assert_eq!(
             h1_json,
-            json!({"status": "ok", "pipelines": [{"route": "POST /hello", "pipeline_version": 1, "guards": []}]})
+            json!({"status": "ok", "pipelines": [
+                {"route": "POST /hello", "pipeline_version": 1, "guards": []},
+                {"route": "PUT /profile", "pipeline_version": 1, "guards": []}
+            ]})
         );
 
         for (m, p) in [
@@ -411,6 +425,27 @@ async fn cat_and_mouse_chained_lifecycle_and_seeded_fuzz_suite() {
                     );
                     assert_failure_envelope(&r, Some(400), &format!("fuzz#{idx} injection"));
                 }
+            }
+        }
+
+        // 5. The same seed over PUT /profile: never a 5xx, always the failure envelope.
+        let mut rng = XorShift64(FUZZ_SEED);
+        for idx in 0..FUZZ_CASES {
+            let mut text = |max: usize| -> String {
+                let len = rng.range(max);
+                (0..len).map(|_| alphabet[rng.range(alphabet.len())]).collect()
+            };
+            let raw = match idx % 4 {
+                0 => text(256).into_bytes(),
+                1 => json!({"name": text(48), "display_name": text(80)}).to_string().into_bytes(),
+                2 => json!({"name": "joaco", "display_name": text(80)}).to_string().into_bytes(),
+                _ => json!({"name": text(48)}).to_string().into_bytes(),
+            };
+            let r = send_raw_http(addr, "PUT", "/profile", &raw);
+            assert!(r.status < 500, "profile fuzz#{idx} produced {}", r.status);
+            assert_eq!(r.nosniff, "nosniff", "profile fuzz#{idx}");
+            if r.status >= 400 {
+                assert_failure_envelope(&r, None, &format!("profile fuzz#{idx}"));
             }
         }
     })

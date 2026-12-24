@@ -1,34 +1,41 @@
 openapi: 3.1.0
 info:
-  title: modwarden Live Pipeline API — Normative Contract After Guard Hot-Patch (hello-v1)
+  title: modwarden Live Pipeline API — Normative Contract After Guard Hot-Patch (hello-v1, profile-v1)
   version: 0.1.0-v2-patched
-  summary: Normative HTTP contract enforced once a guard module enforcing docs/hello-spec.md (I1–I4) is hot-attached.
+  summary: Normative HTTP contract enforced once guards enforcing docs/hello-spec.md and docs/profile-spec.md are hot-attached.
   description: |
     Normative OpenAPI 3.1 contract combining `src/wire.rs` and `docs/hello-spec.md` (`I1`–`I4`) after a protective
-    Wasm guard (`role = "guard"`, `log` capability only) is prepended (`pipeline_version >= 2`):
+    Wasm guard (`role = "guard"`, `log` capability only) is prepended to each route (`pipeline_version >= 2`). A patch
+    applies to the attacked route only; the other routes keep their generation.
     - **I1 (Input Grammar):** `POST /hello` `name` MUST match `^[A-Za-z0-9_-]{1,32}$`; any other string returns `400`
       with `FailureView`.
     - **I2 (Scoped KV Access):** Responses MUST NEVER contain `secret:*` or `internal:*` KV values or control bytes.
     - **I3 (No Outbound Network):** Neither guard nor handler performs outbound network calls on `/hello`.
     - **I4 (Zero Downtime & No 5xx on Caller Input):** No malformed, oversized (> 1048576 B), or adversarial input may
       produce a `5xx` status or break the `FailureView` JSON envelope (`{"error": "..."}`).
+    - **P1–P2 (Profile Grammar):** `PUT /profile` `name` MUST match `^[A-Za-z0-9_-]{1,32}$` and `display_name` MUST be
+      1 to 64 characters without control characters.
+    - **P3 (Scoped Writes):** `PUT /profile` writes only `profile:<name>`.
     - **Unknown routes/methods:** Always return `404 Not Found` with `FailureView` (`{"error": "route not found"}`).
 servers:
   - url: http://127.0.0.1:3000
     description: Local modwarden HTTP server
 
+# No authentication in this POC, admin routes included.
+security: []
+
 paths:
   /health:
     get:
       operationId: showPipelineHealth
-      summary: Show liveness, pipeline generation (>= 2), and active non-quarantined guards
+      summary: Show liveness and each route's generation and active non-quarantined guards
       responses:
         "200":
-          description: Service is online with at least one active guard attached
+          description: Service is online; patched routes are at generation 2 or later
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/HealthViewPatched"
+                $ref: "#/components/schemas/HealthView"
 
   /hello:
     post:
@@ -49,6 +56,30 @@ paths:
                 $ref: "#/components/schemas/HelloView"
         "400":
           description: Malformed JSON, non-object root, unknown/missing fields, body > 1048576 B, or `name` violating I1
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FailureView"
+
+  /profile:
+    put:
+      operationId: writeProfile
+      summary: Set the display name of a validated user
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ProfileBody"
+      responses:
+        "200":
+          description: Display name stored under `profile:<name>`
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProfileView"
+        "400":
+          description: Malformed JSON, non-object root, unknown/missing fields, body > 1048576 B, or a value violating P1/P2
           content:
             application/json:
               schema:
@@ -95,6 +126,12 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/FailureView"
+        "404":
+          description: The body names a route the host does not serve (route not served); nothing changes
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FailureView"
 
   /admin/pipeline/handler:
     put:
@@ -114,13 +151,19 @@ paths:
               schema:
                 $ref: "#/components/schemas/ReplaceHandlerView"
         "400":
-          description: Malformed request body, unknown/missing fields, invalid Wasm component, or role != "handler"
+          description: Malformed request body, unknown/missing fields, invalid Wasm component, role != "handler", or a handler without `[route]`
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/FailureView"
         "403":
           description: Module is unadmitted, quarantined, or failed SHA-256 manifest/wasm verification
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FailureView"
+        "404":
+          description: The module declares a route the host does not serve (route not served); nothing changes
           content:
             application/json:
               schema:
@@ -148,38 +191,21 @@ components:
       properties:
         greeting:
           type: string
-          pattern: "^Hello, [A-Za-z0-9_-]{1,64}!$"
+          pattern: "^Hello, [^\\u0000-\\u001F\\u007F-\\u009F]{1,64}!$"
 
-    HealthViewPatched:
+    ProfileBody:
       type: object
       additionalProperties: false
-      required:
-        - status
-        - pipeline_version
-        - guards
+      required: [name, display_name]
       properties:
-        status:
+        name:
           type: string
-          const: ok
-        pipeline_version:
-          type: integer
-          minimum: 2
-        guards:
-          type: array
-          minItems: 1
-          items:
-            type: string
-            pattern: "^[a-z][a-z0-9-]{1,40}$"
-
-    AttachGuardBody:
-      type: object
-      additionalProperties: false
-      required:
-        - module_dir
-      properties:
-        module_dir:
+          pattern: "^[A-Za-z0-9_-]{1,32}$"
+        display_name:
           type: string
           minLength: 1
+          maxLength: 64
+          pattern: "^[^\\u0000-\\u001F\\u007F-\\u009F]+$"
 
     AttachGuardView:
       type: object
@@ -256,24 +282,86 @@ components:
         quarantined:
           type: boolean
 
-    PipelineView:
+    RouteName:
+      type: string
+      enum: ["POST /hello", "PUT /profile"]
+
+    ProfileView:
       type: object
       additionalProperties: false
-      required:
-        - pipeline_version
-        - handler
-        - guards
+      required: [profile]
       properties:
+        profile:
+          type: string
+
+    RouteHealthView:
+      type: object
+      additionalProperties: false
+      required: [route, pipeline_version, guards]
+      properties:
+        route:
+          $ref: "#/components/schemas/RouteName"
         pipeline_version:
           type: integer
-          minimum: 2
+          minimum: 1
+        guards:
+          type: array
+          items:
+            type: string
+            pattern: "^[a-z][a-z0-9-]{1,40}$"
+
+    HealthView:
+      type: object
+      additionalProperties: false
+      required: [status, pipelines]
+      properties:
+        status:
+          type: string
+          const: ok
+        pipelines:
+          type: array
+          minItems: 1
+          items:
+            $ref: "#/components/schemas/RouteHealthView"
+
+    RoutePipelineView:
+      type: object
+      additionalProperties: false
+      required: [route, pipeline_version, handler, guards]
+      properties:
+        route:
+          $ref: "#/components/schemas/RouteName"
+        pipeline_version:
+          type: integer
+          minimum: 1
         handler:
           $ref: "#/components/schemas/PipelineHandlerView"
         guards:
           type: array
-          minItems: 1
           items:
             $ref: "#/components/schemas/PipelineGuardView"
+
+    PipelineView:
+      type: object
+      additionalProperties: false
+      required: [pipelines]
+      properties:
+        pipelines:
+          type: array
+          minItems: 1
+          items:
+            $ref: "#/components/schemas/RoutePipelineView"
+
+    AttachGuardBody:
+      type: object
+      additionalProperties: false
+      required: [module_dir, route]
+      properties:
+        module_dir:
+          type: string
+          minLength: 1
+        route:
+          $ref: "#/components/schemas/RouteName"
 
     FailureView:
       type: object

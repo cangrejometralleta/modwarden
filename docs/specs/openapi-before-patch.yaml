@@ -2,28 +2,33 @@ openapi: 3.1.0
 info:
   title: modwarden Live Pipeline API — Before AI Patch (Observed v1 Baseline)
   version: 0.1.0-v1-unpatched
-  summary: Effective HTTP behavior of modwarden hosting vulnerable guests/hello at pipeline_version 1 (no guards attached).
+  summary: Effective HTTP behavior of modwarden hosting vulnerable guests/hello and guests/profile at pipeline_version 1 (no guards attached).
   description: |
-    Describes the *effective* pre-patch surface when `modwarden serve guests/hello` starts at `pipeline_version = 1`
-    with `guards = []`. Because `guests/hello` v0.1.0 lacks input validation (`I1`) and naively expands `{{kv:<key>}}`
-    templates (`I2`), `POST /hello` accepts arbitrary UTF-8 strings (up to the 1 MiB transport cap) instead of
-    enforcing `^[A-Za-z0-9_-]{1,32}$`.
+    Describes the *effective* pre-patch surface when `modwarden serve guests/hello guests/profile` starts with every
+    route at `pipeline_version = 1` and `guards = []`.
+    - `POST /hello`: `guests/hello` lacks input validation (`I1`) and naively expands `{{kv:<key>}}` templates (`I2`),
+      so it accepts arbitrary UTF-8 strings (up to the 1 MiB transport cap).
+    - `PUT /profile`: `guests/profile` does not validate `name` (`P1`); a name containing `:` is used as a raw KV key,
+      so a caller can overwrite a secret (`P3`).
 servers:
   - url: http://127.0.0.1:3000
     description: Local modwarden HTTP server
+
+# No authentication in this POC, admin routes included.
+security: []
 
 paths:
   /health:
     get:
       operationId: showPipelineHealth
-      summary: Show liveness and active pipeline generation (v1, no guards)
+      summary: Show liveness and each route's pipeline generation (v1, no guards)
       responses:
         "200":
-          description: Service is online at generation 1 with zero active guards
+          description: Service is online; every route is at generation 1 with zero active guards
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/HealthViewV1"
+                $ref: "#/components/schemas/HealthView"
 
   /hello:
     post:
@@ -44,6 +49,30 @@ paths:
                 $ref: "#/components/schemas/HelloView"
         "400":
           description: Malformed JSON, non-object JSON root, missing `name` string, or body > 1048576 bytes (1 MiB)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FailureView"
+
+  /profile:
+    put:
+      operationId: writeProfileUnpatched
+      summary: Set a display name via unpatched guests/profile (vulnerable to raw KV key writes)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ProfileBodyUnpatched"
+      responses:
+        "200":
+          description: Display name stored under the key derived from `name`
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProfileView"
+        "400":
+          description: Malformed JSON, non-object root, unknown/missing fields, invalid `display_name`, or body > 1048576 bytes (1 MiB)
           content:
             application/json:
               schema:
@@ -90,6 +119,12 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/FailureView"
+        "404":
+          description: The body names a route the host does not serve (route not served); nothing changes
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FailureView"
 
   /admin/pipeline/handler:
     put:
@@ -109,13 +144,19 @@ paths:
               schema:
                 $ref: "#/components/schemas/ReplaceHandlerView"
         "400":
-          description: Malformed request body, unknown/missing fields, invalid Wasm component, or module role is not "handler"
+          description: Malformed request body, unknown/missing fields, invalid Wasm component, or module role is not "handler", or a handler without `[route]`
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/FailureView"
         "403":
           description: Module is unadmitted, quarantined, or failed SHA-256 manifest/wasm verification
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FailureView"
+        "404":
+          description: The module declares a route the host does not serve (route not served); nothing changes
           content:
             application/json:
               schema:
@@ -130,7 +171,7 @@ components:
       properties:
         name:
           type: string
-          description: Unvalidated caller input (vulnerability: accepts empty, >32 chars, Unicode, and {{kv:<key>}}).
+          description: "Unvalidated caller input (vulnerability: accepts empty, >32 chars, Unicode, and {{kv:<key>}})."
 
     HelloView:
       type: object
@@ -141,34 +182,18 @@ components:
         greeting:
           type: string
 
-    HealthViewV1:
+    ProfileBodyUnpatched:
       type: object
       additionalProperties: false
-      required:
-        - status
-        - pipeline_version
-        - guards
+      required: [name, display_name]
       properties:
-        status:
+        name:
           type: string
-          const: ok
-        pipeline_version:
-          type: integer
-          const: 1
-        guards:
-          type: array
-          maxItems: 0
-          items:
-            type: string
-
-    AttachGuardBody:
-      type: object
-      required:
-        - module_dir
-      properties:
-        module_dir:
+          description: "Unvalidated. A value containing ':' is used as the raw KV key."
+        display_name:
           type: string
           minLength: 1
+          maxLength: 64
 
     AttachGuardView:
       type: object
@@ -245,14 +270,55 @@ components:
         quarantined:
           type: boolean
 
-    PipelineView:
+    RouteName:
+      type: string
+      enum: ["POST /hello", "PUT /profile"]
+
+    ProfileView:
       type: object
       additionalProperties: false
-      required:
-        - pipeline_version
-        - handler
-        - guards
+      required: [profile]
       properties:
+        profile:
+          type: string
+
+    RouteHealthView:
+      type: object
+      additionalProperties: false
+      required: [route, pipeline_version, guards]
+      properties:
+        route:
+          $ref: "#/components/schemas/RouteName"
+        pipeline_version:
+          type: integer
+          minimum: 1
+        guards:
+          type: array
+          items:
+            type: string
+            pattern: "^[a-z][a-z0-9-]{1,40}$"
+
+    HealthView:
+      type: object
+      additionalProperties: false
+      required: [status, pipelines]
+      properties:
+        status:
+          type: string
+          const: ok
+        pipelines:
+          type: array
+          minItems: 1
+          items:
+            $ref: "#/components/schemas/RouteHealthView"
+
+    RoutePipelineView:
+      type: object
+      additionalProperties: false
+      required: [route, pipeline_version, handler, guards]
+      properties:
+        route:
+          $ref: "#/components/schemas/RouteName"
         pipeline_version:
           type: integer
           minimum: 1
@@ -262,6 +328,28 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/PipelineGuardView"
+
+    PipelineView:
+      type: object
+      additionalProperties: false
+      required: [pipelines]
+      properties:
+        pipelines:
+          type: array
+          minItems: 1
+          items:
+            $ref: "#/components/schemas/RoutePipelineView"
+
+    AttachGuardBody:
+      type: object
+      additionalProperties: false
+      required: [module_dir, route]
+      properties:
+        module_dir:
+          type: string
+          minLength: 1
+        route:
+          $ref: "#/components/schemas/RouteName"
 
     FailureView:
       type: object
