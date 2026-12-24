@@ -145,6 +145,93 @@ impl PostmortemSynthesizer for OllamaPostmortem {
     }
 }
 
+/// What the deterministic synthesizer knows about one endpoint's flaw.
+struct GuardRecipe {
+    root_cause: &'static str,
+    /// Rust source of `is_valid_body` plus the export, appended to `GUARD_PRELUDE`.
+    check: &'static str,
+}
+
+const GUARD_PRELUDE: &str = r#"wit_bindgen::generate!({
+    world: "module",
+    path: "wit",
+});
+
+struct Component;
+
+impl Guest for Component {
+    fn run(input: String) -> Result<String, String> {
+        if !is_valid_body(&input) {
+            modwarden::host::log::write("blocked invalid body");
+            return Err("invalid body: rejected by the endpoint specification".to_string());
+        }
+        modwarden::host::log::write("allowed body");
+        Ok(input)
+    }
+}
+
+fn is_valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 32
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+"#;
+
+const HELLO_GUARD: GuardRecipe = GuardRecipe {
+    root_cause: "The `hello` handler failed to enforce Spec Invariant `I1` \
+        (`^[A-Za-z0-9_-]{1,32}$`) and expanded `{{kv:...}}` templates from untrusted input, \
+        violating `I2` (Scoped KV Access).",
+    check: r#"fn is_valid_body(input: &str) -> bool {
+    let Ok(body) = serde_json::from_str::<serde_json::Value>(input) else {
+        return false;
+    };
+    let Some(fields) = body.as_object().filter(|fields| fields.len() == 1) else {
+        return false;
+    };
+    fields
+        .get("name")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(is_valid_name)
+}
+
+export!(Component);
+"#,
+};
+
+const PROFILE_GUARD: GuardRecipe = GuardRecipe {
+    root_cause: "The `profile` handler failed to enforce Spec Invariant `P1` \
+        (`^[A-Za-z0-9_-]{1,32}$`) and used a name containing `:` as a raw KV key, violating \
+        `P3` (writes only `profile:<name>`).",
+    check: r#"fn is_valid_body(input: &str) -> bool {
+    let Ok(body) = serde_json::from_str::<serde_json::Value>(input) else {
+        return false;
+    };
+    let Some(fields) = body.as_object().filter(|fields| fields.len() == 2) else {
+        return false;
+    };
+    let text = |key: &str| fields.get(key).and_then(serde_json::Value::as_str);
+    text("name").is_some_and(is_valid_name)
+        && text("display_name").is_some_and(|display_name| {
+            let length = display_name.chars().count();
+            (1..=64).contains(&length) && !display_name.chars().any(char::is_control)
+        })
+}
+
+export!(Component);
+"#,
+};
+
+fn find_guard_recipe(route: &RouteId) -> anyhow::Result<&'static GuardRecipe> {
+    match route.path.as_str() {
+        "/hello" => Ok(&HELLO_GUARD),
+        "/profile" => Ok(&PROFILE_GUARD),
+        _ => anyhow::bail!("no deterministic guard recipe for {route}"),
+    }
+}
+
 /// Deterministic spec-driven postmortem synthesizer for CI and offline demos.
 pub struct SpecGuardPostmortem;
 
@@ -153,19 +240,25 @@ impl PostmortemSynthesizer for SpecGuardPostmortem {
         let short_id = &ctx.alert.id.to_string()[..8];
         let guard_name = format!("guard-{short_id}");
 
+        let recipe = find_guard_recipe(&ctx.route)?;
         let report_markdown = format!(
             "# Postmortem Report — Alert `{}`\n\n\
+             - **Route**: `{}`\n\
              - **Rule**: `{}`\n\
              - **Module**: `{}`\n\
              - **Detail**: {}\n\n\
              ## Root Cause\n\n\
-             The `hello` handler failed to enforce Spec Invariant `I1` (`^[A-Za-z0-9_-]{{1,32}}$`) \
-             and expanded `{{{{kv:...}}}}` templates from untrusted input, violating `I2` (Scoped KV Access).\n\n\
+             {}\n\n\
              ## Live Mitigation\n\n\
              Synthesized zero-capability guard `{guard_name}` (`role = \"guard\"`, `log = true` only) \
-             to reject any input violating `I1` with `400 Bad Request` before reaching `hello`, \
+             to reject any invalid body with `400 Bad Request` before it reaches the handler, \
              preserving zero downtime.\n",
-            ctx.alert.id, ctx.alert.rule, ctx.alert.module, ctx.alert.detail
+            ctx.alert.id,
+            ctx.route,
+            ctx.alert.rule,
+            ctx.alert.module,
+            ctx.alert.detail,
+            recipe.root_cause
         );
 
         let guard_manifest_toml = format!(
@@ -176,43 +269,7 @@ impl PostmortemSynthesizer for SpecGuardPostmortem {
              log = true\n"
         );
 
-        let guard_lib_rs = r#"wit_bindgen::generate!({
-    world: "module",
-    path: "wit",
-});
-
-struct Component;
-
-impl Guest for Component {
-    fn run(input: String) -> Result<String, String> {
-        if !is_valid_body(&input) {
-            modwarden::host::log::write("blocked invalid name");
-            return Err("invalid name: must match ^[A-Za-z0-9_-]{1,32}$".to_string());
-        }
-        modwarden::host::log::write("allowed name");
-        Ok(input)
-    }
-}
-
-fn is_valid_body(input: &str) -> bool {
-    let Ok(body) = serde_json::from_str::<serde_json::Value>(input) else {
-        return false;
-    };
-    let Some(fields) = body.as_object().filter(|fields| fields.len() == 1) else {
-        return false;
-    };
-    fields.get("name").and_then(serde_json::Value::as_str).is_some_and(|name| {
-        !name.is_empty()
-            && name.len() <= 32
-            && name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-    })
-}
-
-export!(Component);
-"#
-        .to_string();
+        let guard_lib_rs = format!("{GUARD_PRELUDE}{}", recipe.check);
 
         Ok(PostmortemArtifact {
             guard_name,

@@ -26,6 +26,8 @@ mod manifest;
 mod monitor;
 #[path = "integration/postmortem.rs"]
 mod postmortem;
+#[path = "integration/profile.rs"]
+mod profile;
 #[path = "integration/prompt_injection.rs"]
 mod prompt_injection;
 #[path = "integration/review.rs"]

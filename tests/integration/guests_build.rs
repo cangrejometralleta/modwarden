@@ -2,7 +2,7 @@ use crate::common;
 
 #[test]
 fn guests_compile() {
-    for name in ["hello", "fetcher", "exfil", "spin", "membomb", "undeclared"] {
+    for name in ["hello", "profile", "fetcher", "exfil", "spin", "membomb", "undeclared"] {
         let bytes = common::guest_wasm(name);
         assert!(
             bytes.starts_with(b"\0asm"),

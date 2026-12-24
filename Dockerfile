@@ -11,8 +11,9 @@
 # Usage (slim):
 #   docker build -t modwarden .
 #   docker volume create modwarden-data
-#   # one-time: admit the handler into /data (fake-approve = static checks only; use an LLM reviewer for real)
+#   # one-time: admit both handlers into /data (fake-approve = static checks only; use an LLM reviewer for real)
 #   docker run --rm -v modwarden-data:/data modwarden admit guests/hello --reviewer fake-approve
+#   docker run --rm -v modwarden-data:/data modwarden admit guests/profile --reviewer fake-approve
 #   docker run --rm -v modwarden-data:/data -p 127.0.0.1:3000:3000 modwarden
 #   curl http://127.0.0.1:3000/health
 #
@@ -28,13 +29,14 @@
 ARG RUST_IMAGE=rust:1-bookworm
 ARG RUNTIME_IMAGE=debian:bookworm-slim
 
-# ---- builder: compile the host binary and the demo handler guest -----------------------------------
+# ---- builder: compile the host binary and the demo handler guests -----------------------------------
 FROM ${RUST_IMAGE} AS builder
 RUN rustup target add wasm32-wasip2
 WORKDIR /src
 COPY . .
 RUN cargo build --release --locked \
- && ./target/release/modwarden build guests/hello
+ && ./target/release/modwarden build guests/hello \
+ && ./target/release/modwarden build guests/profile
 
 # ---- full: toolchain + sources, for runtime guard synthesis ----------------------------------------
 FROM ${RUST_IMAGE} AS full
@@ -44,25 +46,26 @@ RUN rustup target add wasm32-wasip2 \
 WORKDIR /app
 COPY --from=builder /src/target/release/modwarden /usr/local/bin/modwarden
 COPY --from=builder /src/wit ./wit
-COPY --from=builder /src/docs/hello-spec.md ./docs/hello-spec.md
+COPY --from=builder /src/docs/hello-spec.md /src/docs/profile-spec.md ./docs/
 COPY --from=builder /src/guests ./guests
 RUN chown -R modwarden /app
 USER modwarden
 VOLUME /data
 EXPOSE 3000
 ENTRYPOINT ["modwarden", "--state", "/data"]
-CMD ["serve", "guests/hello", "--addr", "0.0.0.0:3000"]
+CMD ["serve", "guests/hello", "guests/profile", "--addr", "0.0.0.0:3000"]
 
 # ---- slim (default): runtime only ------------------------------------------------------------------
 FROM ${RUNTIME_IMAGE} AS slim
 RUN useradd --system --uid 10001 --create-home --home-dir /home/modwarden modwarden \
- && mkdir -p /data /app/guests/hello && chown modwarden /data
+ && mkdir -p /data /app/guests/hello /app/guests/profile && chown modwarden /data
 WORKDIR /app
 COPY --from=builder /src/target/release/modwarden /usr/local/bin/modwarden
 COPY --from=builder /src/guests/hello/module.toml /src/guests/hello/module.wasm ./guests/hello/
+COPY --from=builder /src/guests/profile/module.toml /src/guests/profile/module.wasm ./guests/profile/
 USER modwarden
 VOLUME /data
 EXPOSE 3000
 # Probe GET /health (e.g. a Kubernetes httpGet probe); the slim image has no curl.
 ENTRYPOINT ["modwarden", "--state", "/data"]
-CMD ["serve", "guests/hello", "--addr", "0.0.0.0:3000", "--no-auto-postmortem"]
+CMD ["serve", "guests/hello", "guests/profile", "--addr", "0.0.0.0:3000", "--no-auto-postmortem"]
