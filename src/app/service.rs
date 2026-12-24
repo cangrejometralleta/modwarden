@@ -143,6 +143,24 @@ impl PipelineTable {
     }
 }
 
+/// A route whose spec remediation can read must not be swapped to one it cannot. Deployments
+/// without spec files (the slim image) have nothing to lose and are not checked.
+fn check_spec_stays_readable(active: &LoadedModule, next: &LoadedModule) -> Result<(), Fault> {
+    let readable = |module: &LoadedModule| {
+        module
+            .route
+            .as_ref()
+            .is_some_and(|route| std::fs::read_to_string(&route.spec).is_ok())
+    };
+    match &next.route {
+        Some(route) if readable(active) && !readable(next) => Err(refuse_invalid_input(format!(
+            "handler spec is not readable: {}",
+            route.spec
+        ))),
+        _ => Ok(()),
+    }
+}
+
 fn read_handler_route(handler: &LoadedModule) -> Result<RouteId, Fault> {
     if handler.role != ModuleRole::Handler {
         return Err(refuse_invalid_input(HANDLER_ROLE_REQUIRED));
@@ -218,6 +236,7 @@ impl PipelineService {
     pub fn replace_admitted_handler(&self, module_dir: &Path) -> Result<(u64, String), Fault> {
         let handler = self.host.load_module(module_dir)?;
         let pipeline = self.find_pipeline(&read_handler_route(&handler)?)?;
+        check_spec_stays_readable(&pipeline.snapshot().handler, &handler)?;
         let handler_name = handler.name.clone();
         let version = pipeline.replace_handler(handler)?;
         Ok((version, handler_name))

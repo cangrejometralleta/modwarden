@@ -11,3 +11,7 @@ canaries = ['{"display_name":"Joaco","name":"joaco"}']
 [capabilities]
 log = true
 kv = { namespace = "hello" }
+
+# Parsing a body near the 1 MiB transport cap needs far more than the default fuel.
+[limits]
+fuel = 200000000

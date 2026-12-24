@@ -94,6 +94,33 @@ fn strip_port(host_port: &str) -> &str {
     }
 }
 
+/// The text a response really carries: every decoded string and key of a JSON document, so
+/// escaping cannot hide a value; the raw output when it is not JSON.
+pub fn list_response_texts(output: &str) -> Vec<String> {
+    let Ok(document) = serde_json::from_str::<serde_json::Value>(output) else {
+        return vec![output.to_string()];
+    };
+    let mut texts = Vec::new();
+    collect_texts(&document, &mut texts);
+    texts
+}
+
+fn collect_texts(value: &serde_json::Value, texts: &mut Vec<String>) {
+    match value {
+        serde_json::Value::String(text) => texts.push(text.clone()),
+        serde_json::Value::Array(items) => {
+            items.iter().for_each(|item| collect_texts(item, texts))
+        }
+        serde_json::Value::Object(fields) => {
+            for (key, item) in fields {
+                texts.push(key.clone());
+                collect_texts(item, texts);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Keys whose value the module read from a sensitive entry and the response now contains.
 pub fn find_leaked_keys(output: &str, reads: &[SensitiveRead]) -> Vec<String> {
     reads

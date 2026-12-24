@@ -11,3 +11,7 @@ method = "POST"
 path = "/hello"
 spec = "docs/hello-spec.md"
 canaries = ['{"name":"joaco"}', '{"name":"alice_01"}', '{"name":"user-2"}']
+
+# Parsing a body near the 1 MiB transport cap needs far more than the default fuel.
+[limits]
+fuel = 200000000

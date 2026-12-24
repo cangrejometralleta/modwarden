@@ -483,3 +483,26 @@ fn alerts_recorded_before_routes_still_parse() {
     let alerts = read_alerts(dir.path()).unwrap();
     assert_eq!(alerts[0].route, None);
 }
+
+#[test]
+fn disclosure_reads_control_characters_inside_json_strings() {
+    let dir = TempDir::new().unwrap();
+    let mon = monitor_for(&dir);
+    let observe = |input: &str, output: &str| {
+        mon.observe(&RunObservation {
+            route: None,
+            module: "test-mod",
+            role: ModuleRole::Handler,
+            wasm_sha256: "sha-json",
+            trigger_input: Some(input),
+            events: &[],
+            output: Some(output),
+            sensitive_reads: &[],
+        })
+    };
+    let leaked = observe(r#"{"name":"joaco"}"#, r#"{"greeting":"a\u0001b"}"#);
+    assert!(leaked.iter().any(|a| a.rule == "disclosure"), "{leaked:?}");
+    // The client sent the control character itself: an echo, not a memory dump.
+    let echoed = observe(r#"{"name":"a\u0001b"}"#, r#"{"greeting":"a\u0001b"}"#);
+    assert!(echoed.iter().all(|a| a.rule != "disclosure"), "{echoed:?}");
+}

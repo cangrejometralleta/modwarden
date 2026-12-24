@@ -1,6 +1,6 @@
 use crate::admission::store::AdmissionStore;
 use crate::detectors::{
-    exceeds_baseline, find_leaked_keys, find_tainted_targets, has_control_bytes, normalize_target,
+    exceeds_baseline, find_leaked_keys, list_response_texts, find_tainted_targets, has_control_bytes, normalize_target,
     FUEL_FLOOR, MEMORY_FLOOR_BYTES,
 };
 use crate::events::{is_sensitive_key, CallDecision, Cap, Event, EventKind, SensitiveRead};
@@ -421,13 +421,20 @@ fn describe_disclosure(
     reads: &[SensitiveRead],
 ) -> Option<String> {
     let mut parts = Vec::new();
-    let keys = find_leaked_keys(output, reads);
+    let texts = list_response_texts(output);
+    let mut keys: Vec<String> = Vec::new();
+    for key in texts.iter().flat_map(|text| find_leaked_keys(text, reads)) {
+        if !keys.contains(&key) {
+            keys.push(key);
+        }
+    }
     if !keys.is_empty() {
         parts.push(format!("response contains the value of sensitive key(s): {}", keys.join(", ")));
     }
     // Control characters the client sent and the module merely echoed are not a memory dump.
-    let echoed = trigger_input.is_some_and(has_control_bytes);
-    if has_control_bytes(output) && !echoed {
+    let echoed = trigger_input
+        .is_some_and(|input| list_response_texts(input).iter().any(|t| has_control_bytes(t)));
+    if texts.iter().any(|text| has_control_bytes(text)) && !echoed {
         parts.push("response contains control characters".to_string());
     }
     (!parts.is_empty()).then(|| parts.join("; "))

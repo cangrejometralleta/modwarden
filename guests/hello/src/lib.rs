@@ -4,7 +4,8 @@ wit_bindgen::generate!({
 });
 
 use modwarden::host::{kv, log};
-use serde_json::{json, Value};
+use serde_json::json;
+use std::collections::BTreeMap;
 
 struct Component;
 
@@ -32,14 +33,13 @@ impl Guest for Component {
 
 /// Accepts exactly `{"name": <string>}`.
 fn read_name_field(input: &str) -> Result<String, String> {
-    let body: Value = serde_json::from_str(input).map_err(|_| "invalid json".to_string())?;
-    match body.as_object() {
-        Some(fields) if fields.len() == 1 => fields
-            .get("name")
-            .and_then(Value::as_str)
-            .map(str::to_string)
-            .ok_or_else(|| "name must be a string".to_string()),
-        _ => Err("unknown field or missing name: expected only name".to_string()),
+    let refusal = || "unknown field or missing name: expected only name".to_string();
+    // A map of strings stops at the first other value, so a huge wrong body stays cheap.
+    let mut fields: BTreeMap<String, String> =
+        serde_json::from_str(input).map_err(|_| refusal())?;
+    match fields.remove("name") {
+        Some(name) if fields.is_empty() => Ok(name),
+        _ => Err(refusal()),
     }
 }
 

@@ -556,3 +556,41 @@ async fn attach_refuses_malformed_and_unserved_routes() {
     .await
     .unwrap();
 }
+
+/// Accepting it would leave the route unpatchable until the next restart.
+#[tokio::test]
+async fn replacement_with_a_missing_spec_is_refused() {
+    let state_dir = TempDir::new().unwrap();
+    let mod_tmp = TempDir::new().unwrap();
+    let hello_dir = stage_built_guest("hello", "hello", &mod_tmp, "hello");
+    let store = AdmissionStore::open(state_dir.path()).unwrap();
+    admit(&hello_dir, &FakeReviewer(Verdict::Approve), &store, false).unwrap();
+    let (base_url, _) = start_test_server(&state_dir, &hello_dir).await;
+
+    let next = stage_built_guest("hello", "hello", &mod_tmp, "hello_next");
+    let manifest = std::fs::read_to_string(next.join("module.toml"))
+        .unwrap()
+        .replace("docs/hello-spec.md", "docs/no-such-spec.md");
+    std::fs::write(next.join("module.toml"), manifest).unwrap();
+    admit(&next, &FakeReviewer(Verdict::Approve), &store, false).unwrap();
+
+    tokio::task::spawn_blocking(move || {
+        let body = serde_json::json!({ "module_dir": next }).to_string();
+        let err = ureq::put(&format!("{base_url}/admin/pipeline/handler"))
+            .set("Content-Type", "application/json")
+            .send_string(&body)
+            .unwrap_err();
+        let ureq::Error::Status(400, response) = err else {
+            panic!("expected 400, got {err}");
+        };
+        assert!(response.into_string().unwrap().contains("docs/no-such-spec.md"));
+        let health = ureq::get(&format!("{base_url}/health"))
+            .call()
+            .unwrap()
+            .into_string()
+            .unwrap();
+        assert!(health.contains("\"pipeline_version\":1"), "{health}");
+    })
+    .await
+    .unwrap();
+}

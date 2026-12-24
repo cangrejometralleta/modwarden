@@ -151,7 +151,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/ReplaceHandlerView"
         "400":
-          description: Malformed request body, unknown/missing fields, invalid Wasm component, role != "handler", or a handler without `[route]`
+          description: Malformed request body, unknown/missing fields, invalid Wasm component, role != "handler", a handler without `[route]`, or one whose spec file cannot be read
           content:
             application/json:
               schema:

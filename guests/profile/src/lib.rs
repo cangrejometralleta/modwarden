@@ -4,7 +4,8 @@ wit_bindgen::generate!({
 });
 
 use modwarden::host::{kv, log};
-use serde_json::{json, Value};
+use serde_json::json;
+use std::collections::BTreeMap;
 
 const MAX_DISPLAY_NAME_CHARS: usize = 64;
 
@@ -31,11 +32,16 @@ impl Guest for Component {
 
 /// Accepts exactly `{"name": <string>, "display_name": <1 to 64 printable characters>}`.
 fn read_profile_fields(input: &str) -> Result<(String, String), String> {
-    let body: Value = serde_json::from_str(input).map_err(|_| "invalid json".to_string())?;
-    let fields = body.as_object().filter(|fields| fields.len() == 2);
-    let text = |key| fields?.get(key)?.as_str();
-    let (Some(name), Some(display_name)) = (text("name"), text("display_name")) else {
-        return Err("unknown field or missing field: expected name and display_name".to_string());
+    let refusal = || "unknown field or missing field: expected name and display_name".to_string();
+    // A map of strings stops at the first other value, so a huge wrong body stays cheap.
+    let mut fields: BTreeMap<String, String> =
+        serde_json::from_str(input).map_err(|_| refusal())?;
+    let (Some(name), Some(display_name), true) = (
+        fields.remove("name"),
+        fields.remove("display_name"),
+        fields.is_empty(),
+    ) else {
+        return Err(refusal());
     };
     let length = display_name.chars().count();
     if length == 0
@@ -44,7 +50,7 @@ fn read_profile_fields(input: &str) -> Result<(String, String), String> {
     {
         return Err("invalid display_name: 1 to 64 characters, no control characters".to_string());
     }
-    Ok((name.to_string(), display_name.to_string()))
+    Ok((name, display_name))
 }
 
 export!(Component);

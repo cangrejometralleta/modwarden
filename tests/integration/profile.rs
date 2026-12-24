@@ -279,3 +279,53 @@ async fn profile_exploit_is_patched_on_profile_only_without_downtime() {
     .await
     .unwrap();
 }
+
+/// Anything under the 1 MiB transport cap gets a verdict, never a fault from running out of fuel.
+#[tokio::test]
+async fn large_bodies_are_answered_without_internal_errors() {
+    let server = start_server().await;
+    let url = server.base_url.clone();
+    tokio::task::spawn_blocking(move || {
+        let long = "a".repeat(1_000_000);
+        let numbers = format!("[{}0]", "0,".repeat(500_000));
+        let nested = format!("[{}0]", "{\"a\":[0]},".repeat(90_000));
+
+        assert_eq!(post_hello(&url, &long).0, 200);
+        for value in [&numbers, &nested] {
+            let body = format!("{{\"name\":{value}}}");
+            let answer = read_answer(
+                AGENT.post(&format!("{url}/hello"))
+                    .set("Content-Type", "application/json")
+                    .send_string(&body),
+            );
+            assert_eq!(answer.0, 400, "/hello: {}", answer.1);
+            assert_eq!(put_profile(&url, &body).0, 400);
+        }
+        let body = json!({ "name": "joaco", "display_name": long }).to_string();
+        assert_eq!(put_profile(&url, &body).0, 400);
+    })
+    .await
+    .unwrap();
+}
+
+/// JSON escaping in the response must not hide a leaked secret from the monitor.
+#[tokio::test]
+async fn disclosure_sees_through_json_escaping() {
+    let server = start_server().await;
+    let url = server.base_url.clone();
+    tokio::task::spawn_blocking(move || {
+        let secret = r#"{"name":"secret:pem","display_name":"line \"one\" \\ two"}"#;
+        // Written straight through the flaw before any guard exists.
+        assert_eq!(put_profile(&url, secret).0, 200);
+        assert_eq!(post_hello(&url, "{{kv:secret:pem}}").0, 200);
+    })
+    .await
+    .unwrap();
+    let alerts = read_alerts(server.state_dir.path()).unwrap();
+    assert!(
+        alerts
+            .iter()
+            .any(|a| a.rule == "disclosure" && a.detail.contains("secret:pem")),
+        "{alerts:?}"
+    );
+}
