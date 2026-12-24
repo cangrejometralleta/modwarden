@@ -53,6 +53,8 @@ pub struct PreparedModule {
     pub manifest: Manifest,
     pub wasm_sha256: String,
     pub component: Component,
+    /// Directory the module was admitted from; empty for modules compiled from bytes.
+    pub source_dir: PathBuf,
     module_pre: ModulePre<HostState>,
 }
 
@@ -171,12 +173,23 @@ impl Runtime {
         manifest: Manifest,
         wasm_sha256: String,
     ) -> anyhow::Result<Arc<PreparedModule>> {
+        self.compile_from(PathBuf::new(), wasm, manifest, wasm_sha256)
+    }
+
+    fn compile_from(
+        &self,
+        source_dir: PathBuf,
+        wasm: &[u8],
+        manifest: Manifest,
+        wasm_sha256: String,
+    ) -> anyhow::Result<Arc<PreparedModule>> {
         let component = Component::from_binary(&self.engine, wasm)?;
         let module_pre = prepare_module_pre(&self.linker, &component)?;
         Ok(Arc::new(PreparedModule {
             manifest,
             wasm_sha256,
             component,
+            source_dir,
             module_pre,
         }))
     }
@@ -234,7 +247,7 @@ impl Runtime {
             ));
         }
 
-        self.compile(&wasm, manifest, wasm_sha)
+        self.compile_from(module_dir.to_path_buf(), &wasm, manifest, wasm_sha)
             .map_err(|e| RunError::Load(e.to_string()))
     }
 

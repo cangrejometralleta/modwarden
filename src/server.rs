@@ -1,4 +1,4 @@
-pub use crate::app::service::{PipelineHandle, PipelineSnapshot};
+pub use crate::app::service::{PipelineHandle, PipelineSnapshot, PipelineTable};
 
 use crate::app::service::PipelineService;
 use crate::app::status::STATUS_INTERNAL_ERROR;
@@ -21,7 +21,7 @@ use std::sync::Arc;
 
 pub struct ServerState {
     pub runtime: Arc<Runtime>,
-    pub pipeline: Arc<PipelineHandle>,
+    pub table: Arc<PipelineTable>,
     pub monitor: Arc<Monitor>,
     pub sink: Arc<dyn EventSink>,
 }
@@ -35,7 +35,7 @@ pub fn router(state: Arc<ServerState>) -> Router {
     });
     let service = Arc::new(PipelineService {
         host,
-        pipeline: state.pipeline.clone(),
+        table: state.table.clone(),
     });
     let door = PipelineDoor { service };
     serve_libretto(door.declare_pipeline_routes())

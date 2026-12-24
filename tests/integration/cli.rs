@@ -148,3 +148,29 @@ fn exfil_quarantines_on_first_run_and_blocks_second() {
         .assert()
         .code(4);
 }
+
+#[test]
+fn serve_refuses_a_handler_whose_spec_is_missing() {
+    let state = TempDir::new().unwrap();
+    let mod_tmp = TempDir::new().unwrap();
+    let hello = stage_guest("hello", &mod_tmp);
+    let manifest = hello.join("module.toml");
+    let raw = std::fs::read_to_string(&manifest).unwrap();
+    std::fs::write(&manifest, raw.replace("docs/hello-spec.md", "docs/no-such-spec.md")).unwrap();
+    let state_path = state.path().to_str().unwrap();
+
+    Command::cargo_bin("modwarden")
+        .unwrap()
+        .args(["--state", state_path, "admit", hello.to_str().unwrap(), "--reviewer", "fake-approve"])
+        .assert()
+        .success();
+
+    let output = Command::cargo_bin("modwarden")
+        .unwrap()
+        .args(["--state", state_path, "serve", hello.to_str().unwrap(), "--addr", "127.0.0.1:0"])
+        .timeout(std::time::Duration::from_secs(20))
+        .assert()
+        .failure();
+    let stderr = String::from_utf8_lossy(&output.get_output().stderr).to_string();
+    assert!(stderr.contains("docs/no-such-spec.md"), "{stderr}");
+}

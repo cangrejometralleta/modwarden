@@ -1,8 +1,8 @@
 use crate::faults::Fault;
-use crate::manifest::ModuleRole;
+use crate::manifest::{ModuleRole, RouteId, RouteSpec};
 use std::any::Any;
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// Domain card for an admitted module; engine-compiled code stays opaque behind `artifact`.
@@ -12,6 +12,10 @@ pub struct LoadedModule {
     pub version: String,
     pub role: ModuleRole,
     pub sha256: String,
+    /// The endpoint a handler serves; `None` for guards.
+    pub route: Option<RouteSpec>,
+    /// Where the module was loaded from; remediation reads the handler source here.
+    pub source_dir: PathBuf,
     artifact: Arc<dyn Any + Send + Sync>,
 }
 
@@ -29,8 +33,20 @@ impl LoadedModule {
             version: version.into(),
             role,
             sha256: sha256.into(),
+            route: None,
+            source_dir: PathBuf::new(),
             artifact,
         }
+    }
+
+    pub fn with_route(mut self, route: RouteSpec) -> Self {
+        self.route = Some(route);
+        self
+    }
+
+    pub fn with_source_dir(mut self, dir: PathBuf) -> Self {
+        self.source_dir = dir;
+        self
     }
 
     /// Reads the adapter-owned artifact inside the provider implementation that created it.
@@ -58,6 +74,7 @@ pub trait ModuleHost: Send + Sync {
     fn run_module(
         &self,
         module: &LoadedModule,
+        route: &RouteId,
         input: &str,
         trigger: &str,
     ) -> Result<String, Fault>;

@@ -12,12 +12,13 @@ use modwarden::monitor::{
     read_alerts, write_triage, LlmTriage, Monitor, RunObservation, DEFAULT_BASELINE_RUNS,
 };
 use modwarden::postmortem::{
+    read_handler_spec,
     run_postmortem, LlmPostmortem, MaliciousPostmortem, PostmortemSynthesizer, SpecGuardPostmortem,
 };
 use modwarden::remediation::{attach_auto_remediation, RemediationConfig};
 use modwarden::runtime::caps::seed_demo_hello_kv;
 use modwarden::runtime::{RunError, Runtime, RuntimeConfig};
-use modwarden::server::{router, PipelineHandle, ServerState};
+use modwarden::server::{router, PipelineTable, ServerState};
 use modwarden::settings::{load_llm_settings, LlmOverrides, LlmProvider};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
@@ -113,15 +114,15 @@ enum Commands {
     },
     /// Start the live HTTP pipeline server (with event-driven auto-postmortem enabled by default)
     Serve {
-        handler_dir: PathBuf,
+        /// One directory per endpoint; each module.toml declares its [route]
+        #[arg(required = true)]
+        handler_dirs: Vec<PathBuf>,
         #[arg(long, default_value = "127.0.0.1:3000")]
         addr: String,
         #[arg(long)]
         seed_demo_kv: bool,
         #[arg(long)]
         no_auto_postmortem: bool,
-        #[arg(long, default_value = "docs/hello-spec.md")]
-        spec: PathBuf,
         #[arg(long, default_value = "wit")]
         wit: PathBuf,
         #[arg(long)]
@@ -143,8 +144,6 @@ enum Commands {
         alert: Option<Uuid>,
         #[arg(long, default_value = "guests/hello")]
         handler: PathBuf,
-        #[arg(long, default_value = "docs/hello-spec.md")]
-        spec: PathBuf,
         #[arg(long, default_value = "wit")]
         wit: PathBuf,
         #[arg(long, default_value = "guests")]
@@ -165,6 +164,9 @@ enum Commands {
     /// Hot-attach an already-admitted guard module to a running server
     Attach {
         guard_dir: PathBuf,
+        /// Pipeline to patch, e.g. "PUT /profile"
+        #[arg(long)]
+        route: String,
         #[arg(long, default_value = "http://127.0.0.1:3000")]
         server: String,
     },
@@ -346,7 +348,9 @@ fn run_cli(cli: Cli) -> anyhow::Result<ExitCode> {
                     let sha = sha256_hex(&wasm);
                     let store = AdmissionStore::open(&cli.state)?;
                     let mon = Monitor::new(&cli.state, store, DEFAULT_BASELINE_RUNS);
+                    let route = manifest.route.as_ref().map(|r| r.id().to_string());
                     let alerts = mon.observe(&RunObservation {
+                        route: route.as_deref(),
                         module: &manifest.name,
                         role: manifest.role,
                         wasm_sha256: &sha,
@@ -395,11 +399,10 @@ fn run_cli(cli: Cli) -> anyhow::Result<ExitCode> {
         }
 
         Commands::Serve {
-            handler_dir,
+            handler_dirs,
             addr,
             seed_demo_kv,
             no_auto_postmortem,
-            spec,
             wit,
             guards_dir,
             synthesizer,
@@ -415,8 +418,20 @@ fn run_cli(cli: Cli) -> anyhow::Result<ExitCode> {
                 state_dir: cli.state.clone(),
             })?);
             let store = AdmissionStore::open(&cli.state)?;
-            let handler = rt.load_admitted(&handler_dir)?;
-            let pipeline = Arc::new(PipelineHandle::new(handler));
+            let mut handlers = Vec::new();
+            for dir in &handler_dirs {
+                let prepared = rt.load_admitted(dir)?;
+                if !no_auto_postmortem {
+                    if let Some(route) = &prepared.manifest.route {
+                        read_handler_spec(route)?;
+                    }
+                }
+                handlers.push(prepared.into());
+            }
+            let table = Arc::new(
+                PipelineTable::open(handlers)
+                    .map_err(|fault| anyhow::anyhow!("cannot serve: {fault:?}"))?,
+            );
             let monitor = Arc::new(Monitor::new(&cli.state, store, DEFAULT_BASELINE_RUNS));
             let sink = Arc::new(JsonlSink::open(&cli.state.join("events.jsonl"))?);
 
@@ -434,15 +449,13 @@ fn run_cli(cli: Cli) -> anyhow::Result<ExitCode> {
                 Some(attach_auto_remediation(
                     RemediationConfig {
                         state_dir: cli.state.clone(),
-                        handler_dir: handler_dir.clone(),
-                        spec_path: spec,
                         wit_dir: wit,
                         guards_dir: effective_guards,
                         target_dir,
                     },
                     &monitor,
                     rt.clone(),
-                    pipeline.clone(),
+                    table.clone(),
                     synth,
                     rev,
                 ))
@@ -452,7 +465,7 @@ fn run_cli(cli: Cli) -> anyhow::Result<ExitCode> {
 
             let state = Arc::new(ServerState {
                 runtime: rt,
-                pipeline,
+                table,
                 monitor,
                 sink,
             });
@@ -471,7 +484,6 @@ fn run_cli(cli: Cli) -> anyhow::Result<ExitCode> {
         Commands::Postmortem {
             alert,
             handler,
-            spec,
             wit,
             guards_dir,
             synthesizer,
@@ -499,7 +511,6 @@ fn run_cli(cli: Cli) -> anyhow::Result<ExitCode> {
                 &cli.state,
                 alert,
                 &handler,
-                &spec,
                 &wit,
                 &guards_dir,
                 target_opt,
@@ -529,9 +540,13 @@ fn run_cli(cli: Cli) -> anyhow::Result<ExitCode> {
             }
         }
 
-        Commands::Attach { guard_dir, server } => {
+        Commands::Attach {
+            guard_dir,
+            route,
+            server,
+        } => {
             let attach_url = format!("{}/admin/pipeline/guards", server.trim_end_matches('/'));
-            let payload = serde_json::json!({ "module_dir": guard_dir }).to_string();
+            let payload = serde_json::json!({ "module_dir": guard_dir, "route": route }).to_string();
             let resp = ureq::post(&attach_url)
                 .set("Content-Type", "application/json")
                 .send_string(&payload)?;

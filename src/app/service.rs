@@ -1,6 +1,7 @@
 use crate::app::providers::{LoadedModule, ModuleHost};
-use crate::faults::{refuse_invalid_input, Fault};
-use crate::manifest::ModuleRole;
+use crate::faults::{refuse_invalid_input, report_missing_record, Fault};
+use crate::manifest::{ModuleRole, RouteId};
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, RwLock};
 
@@ -8,6 +9,10 @@ pub const INITIAL_PIPELINE_VERSION: u64 = 1;
 pub const GUARD_ROLE_REQUIRED: &str = "only role = \"guard\" modules can be attached";
 pub const HANDLER_ROLE_REQUIRED: &str =
     "only role = \"handler\" modules can replace the primary handler";
+pub const ROUTE_REQUIRED: &str = "handler module.toml declares no [route]";
+pub const ROUTE_NOT_SERVED: &str = "route not served";
+pub const DUPLICATE_ROUTE: &str = "two handlers declare the same route";
+pub const HANDLERS_REQUIRED: &str = "at least one handler is required";
 
 /// Immutable stage snapshot swapped atomically on live pipeline updates.
 #[derive(Debug, Clone)]
@@ -80,9 +85,10 @@ impl PipelineHandle {
     }
 }
 
-/// Domain state describing the active pipeline without wire or HTTP dependencies.
+/// Domain state describing one pipeline without wire or HTTP dependencies.
 #[derive(Debug, Clone)]
 pub struct PipelineState {
+    pub route: RouteId,
     pub version: u64,
     pub handler_name: String,
     pub handler_version: String,
@@ -98,75 +104,153 @@ pub struct GuardState {
     pub quarantined: bool,
 }
 
+/// Generation and active guard names of one route.
+#[derive(Debug, Clone)]
+pub struct RouteHealth {
+    pub route: RouteId,
+    pub version: u64,
+    pub guards: Vec<String>,
+}
+
+/// The fixed set of live pipelines, one per route, decided at startup.
+pub struct PipelineTable {
+    pipelines: BTreeMap<RouteId, Arc<PipelineHandle>>,
+}
+
+impl PipelineTable {
+    /// Opens generation 1 for every handler; each needs its own declared route.
+    pub fn open(handlers: Vec<LoadedModule>) -> Result<Self, Fault> {
+        if handlers.is_empty() {
+            return Err(refuse_invalid_input(HANDLERS_REQUIRED));
+        }
+        let mut pipelines = BTreeMap::new();
+        for handler in handlers {
+            let route = read_handler_route(&handler)?;
+            let handle = Arc::new(PipelineHandle::new(handler));
+            if pipelines.insert(route, handle).is_some() {
+                return Err(refuse_invalid_input(DUPLICATE_ROUTE));
+            }
+        }
+        Ok(Self { pipelines })
+    }
+
+    pub fn find(&self, route: &RouteId) -> Option<Arc<PipelineHandle>> {
+        self.pipelines.get(route).cloned()
+    }
+
+    pub fn list(&self) -> impl Iterator<Item = (&RouteId, &Arc<PipelineHandle>)> {
+        self.pipelines.iter()
+    }
+}
+
+fn read_handler_route(handler: &LoadedModule) -> Result<RouteId, Fault> {
+    if handler.role != ModuleRole::Handler {
+        return Err(refuse_invalid_input(HANDLER_ROLE_REQUIRED));
+    }
+    handler
+        .route
+        .as_ref()
+        .map(|spec| spec.id())
+        .ok_or_else(|| refuse_invalid_input(ROUTE_REQUIRED))
+}
+
 /// Application service orchestrating `[guards...] -> handler` runs and zero-downtime module swaps.
 pub struct PipelineService {
     pub host: Arc<dyn ModuleHost>,
-    pub pipeline: Arc<PipelineHandle>,
+    pub table: Arc<PipelineTable>,
 }
 
 impl PipelineService {
-    /// Reads the active pipeline generation and non-quarantined guard names.
-    pub fn read_active_health(&self) -> (u64, Vec<String>) {
-        let snap = self.pipeline.snapshot();
-        let active_guards = snap
-            .guards
-            .iter()
-            .filter(|g| !self.host.check_quarantined(&g.sha256))
-            .map(|g| g.name.clone())
-            .collect();
-        (snap.version, active_guards)
+    /// Reads each pipeline's generation and non-quarantined guard names.
+    pub fn read_active_health(&self) -> Vec<RouteHealth> {
+        self.table
+            .list()
+            .map(|(route, handle)| {
+                let snap = handle.snapshot();
+                RouteHealth {
+                    route: route.clone(),
+                    version: snap.version,
+                    guards: self.list_active_guards(&snap.guards),
+                }
+            })
+            .collect()
     }
 
-    /// Reads full pipeline metadata including quarantine flags.
-    pub fn read_pipeline_state(&self) -> PipelineState {
-        let snap = self.pipeline.snapshot();
-        let guards = snap
-            .guards
-            .iter()
-            .map(|g| self.format_guard_state(g))
-            .collect();
-
-        PipelineState {
-            version: snap.version,
-            handler_name: snap.handler.name.clone(),
-            handler_version: snap.handler.version.clone(),
-            handler_sha256: snap.handler.sha256.clone(),
-            guards,
-        }
+    /// Reads full metadata of every pipeline, including quarantine flags.
+    pub fn read_pipeline_state(&self) -> Vec<PipelineState> {
+        self.table
+            .list()
+            .map(|(route, handle)| {
+                let snap = handle.snapshot();
+                PipelineState {
+                    route: route.clone(),
+                    version: snap.version,
+                    handler_name: snap.handler.name.clone(),
+                    handler_version: snap.handler.version.clone(),
+                    handler_sha256: snap.handler.sha256.clone(),
+                    guards: snap.guards.iter().map(|g| self.format_guard_state(g)).collect(),
+                }
+            })
+            .collect()
     }
 
-    /// Runs the active `[guards...] -> handler` chain for a caller name.
-    pub fn greet_hello_caller(&self, raw_name: &str) -> Result<String, Fault> {
-        let snap = self.pipeline.snapshot();
-        let sanitized = self.run_guard_chain(&snap.guards, raw_name)?;
-        self.host.run_module(&snap.handler, &sanitized, raw_name)
+    /// Runs one route's `[guards...] -> handler` chain over a canonical request body.
+    pub fn run_route(&self, route: &RouteId, input: &str) -> Result<String, Fault> {
+        let snap = self.find_pipeline(route)?.snapshot();
+        let checked = self.run_guard_chain(route, &snap.guards, input)?;
+        self.host.run_module(&snap.handler, route, &checked, input)
     }
 
-    /// Loads an admitted guard off the lock and atomically prepends it to the live pipeline.
-    pub fn attach_admitted_guard(&self, module_dir: &Path) -> Result<(u64, String), Fault> {
+    /// Loads an admitted guard off the lock and atomically prepends it to one route.
+    pub fn attach_admitted_guard(
+        &self,
+        route: &RouteId,
+        module_dir: &Path,
+    ) -> Result<(u64, String), Fault> {
+        let pipeline = self.find_pipeline(route)?;
         let guard = self.host.load_module(module_dir)?;
         let guard_name = guard.name.clone();
-        let version = self.pipeline.prepend_guard(guard)?;
+        let version = pipeline.prepend_guard(guard)?;
         Ok((version, guard_name))
     }
 
-    /// Loads an admitted handler off the lock and atomically replaces the primary handler.
+    /// Loads an admitted handler off the lock and swaps it into the route it declares.
     pub fn replace_admitted_handler(&self, module_dir: &Path) -> Result<(u64, String), Fault> {
         let handler = self.host.load_module(module_dir)?;
+        let pipeline = self.find_pipeline(&read_handler_route(&handler)?)?;
         let handler_name = handler.name.clone();
-        let version = self.pipeline.replace_handler(handler)?;
+        let version = pipeline.replace_handler(handler)?;
         Ok((version, handler_name))
     }
 
-    fn run_guard_chain(&self, guards: &[LoadedModule], raw_name: &str) -> Result<String, Fault> {
-        let mut current = raw_name.to_string();
+    fn find_pipeline(&self, route: &RouteId) -> Result<Arc<PipelineHandle>, Fault> {
+        self.table
+            .find(route)
+            .ok_or_else(|| report_missing_record(ROUTE_NOT_SERVED))
+    }
+
+    fn run_guard_chain(
+        &self,
+        route: &RouteId,
+        guards: &[LoadedModule],
+        input: &str,
+    ) -> Result<String, Fault> {
+        let mut current = input.to_string();
         for guard in guards {
             if self.host.check_quarantined(&guard.sha256) {
                 continue;
             }
-            current = self.host.run_module(guard, &current, raw_name)?;
+            current = self.host.run_module(guard, route, &current, input)?;
         }
         Ok(current)
+    }
+
+    fn list_active_guards(&self, guards: &[LoadedModule]) -> Vec<String> {
+        guards
+            .iter()
+            .filter(|g| !self.host.check_quarantined(&g.sha256))
+            .map(|g| g.name.clone())
+            .collect()
     }
 
     fn format_guard_state(&self, guard: &LoadedModule) -> GuardState {

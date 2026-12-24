@@ -8,6 +8,12 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct HealthView {
     pub status: String,
+    pub pipelines: Vec<RouteHealthView>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RouteHealthView {
+    pub route: String,
     pub pipeline_version: u64,
     pub guards: Vec<String>,
 }
@@ -16,6 +22,7 @@ pub struct HealthView {
 #[serde(deny_unknown_fields)]
 pub struct AttachGuardBody {
     pub module_dir: String,
+    pub route: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -53,6 +60,12 @@ pub struct PipelineGuardView {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PipelineView {
+    pub pipelines: Vec<RoutePipelineView>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RoutePipelineView {
+    pub route: String,
     pub pipeline_version: u64,
     pub handler: PipelineHandlerView,
     pub guards: Vec<PipelineGuardView>,

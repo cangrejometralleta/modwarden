@@ -56,6 +56,9 @@ pub struct Alert {
     pub detail: String,
     pub trigger_input: Option<String>,
     pub action_required: ActionRequired,
+    /// The pipeline that served the run, e.g. `"PUT /profile"`.
+    #[serde(default)]
+    pub route: Option<String>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -72,6 +75,7 @@ struct BaselineState {
 /// Everything the monitor learns from one run. `output` and `sensitive_reads` are optional
 /// context for response-side rules; callers without them pass `None` and an empty slice.
 pub struct RunObservation<'a> {
+    pub route: Option<&'a str>,
     pub module: &'a str,
     pub role: ModuleRole,
     pub wasm_sha256: &'a str,
@@ -116,6 +120,7 @@ impl Monitor {
         events: &[Event],
     ) -> Vec<Alert> {
         self.observe(&RunObservation {
+            route: None,
             module,
             role,
             wasm_sha256,
@@ -128,6 +133,7 @@ impl Monitor {
 
     pub fn observe(&self, obs: &RunObservation<'_>) -> Vec<Alert> {
         let RunObservation {
+            route,
             module,
             role,
             wasm_sha256,
@@ -197,6 +203,7 @@ impl Monitor {
                 detail: format!("denied capability call(s): {}", denied_targets.join(", ")),
                 trigger_input: trigger_input.map(str::to_string),
                 action_required: ActionRequired::Quarantine,
+                route: route.map(str::to_string),
             });
         }
 
@@ -216,6 +223,7 @@ impl Monitor {
                 ),
                 trigger_input: trigger_input.map(str::to_string),
                 action_required: action,
+                route: route.map(str::to_string),
             });
         }
 
@@ -237,6 +245,7 @@ impl Monitor {
                 detail: format!("request input shapes capability target(s): {}", listed.join(", ")),
                 trigger_input: trigger_input.map(str::to_string),
                 action_required: action,
+                route: route.map(str::to_string),
             });
         }
         if let Some(detail) = output.and_then(|out| describe_disclosure(out, trigger_input, sensitive_reads)) {
@@ -259,6 +268,7 @@ impl Monitor {
                 detail,
                 trigger_input: trigger_input.map(str::to_string),
                 action_required: action,
+                route: route.map(str::to_string),
             });
         }
         let tainted_pairs: BTreeSet<(Cap, String)> = tainted
@@ -284,6 +294,7 @@ impl Monitor {
                 detail: format!("{trap_count} traps in last {} runs", baseline.recent_traps.len()),
                 trigger_input: trigger_input.map(str::to_string),
                 action_required: ActionRequired::None,
+                route: route.map(str::to_string),
             });
         }
 
@@ -312,6 +323,7 @@ impl Monitor {
                     detail: format!("novel target(s) post-baseline: {}", novel.join(", ")),
                     trigger_input: trigger_input.map(str::to_string),
                     action_required: ActionRequired::None,
+                    route: route.map(str::to_string),
                 });
             }
         }
@@ -332,6 +344,7 @@ impl Monitor {
                     detail,
                     trigger_input: trigger_input.map(str::to_string),
                     action_required: ActionRequired::None,
+                    route: route.map(str::to_string),
                 });
             }
         }

@@ -356,6 +356,7 @@ fn observe_response(
     reads: &[SensitiveRead],
 ) -> Vec<Alert> {
     mon.observe(&RunObservation {
+        route: None,
         module: "test-mod",
         role,
         wasm_sha256: sha,
@@ -461,6 +462,7 @@ fn disclosure_ignores_control_bytes_echoed_from_input() {
     let store = AdmissionStore::open(dir.path()).unwrap();
     let mon = Monitor::new(dir.path(), store.clone(), 5);
     let alerts = mon.observe(&RunObservation {
+        route: None,
         module: "echo-guard",
         role: ModuleRole::Guard,
         wasm_sha256: "echosha",
@@ -471,4 +473,13 @@ fn disclosure_ignores_control_bytes_echoed_from_input() {
     });
     assert!(alerts.is_empty(), "attacker input must not quarantine an echoing guard");
     assert!(!store.is_quarantined("echosha"));
+}
+
+#[test]
+fn alerts_recorded_before_routes_still_parse() {
+    let dir = TempDir::new().unwrap();
+    let line = r#"{"id":"00000000-0000-0000-0000-000000000000","ts":"2026-12-22T00:00:00Z","run_id":"00000000-0000-0000-0000-000000000000","module":"hello","wasm_sha256":"ab","severity":"high","rule":"sensitive-kv","detail":"d","trigger_input":null,"action_required":"none"}"#;
+    std::fs::write(dir.path().join("alerts.jsonl"), format!("{line}\n")).unwrap();
+    let alerts = read_alerts(dir.path()).unwrap();
+    assert_eq!(alerts[0].route, None);
 }

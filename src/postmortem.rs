@@ -5,7 +5,7 @@ use crate::admission::review::{AdmissionDecision, Reviewer};
 use crate::admission::store::AdmissionStore;
 use crate::events::{read_jsonl, Event, MemorySink};
 use crate::llm::JsonChatModel;
-use crate::manifest::{validate_module_name, Manifest, ManifestError, ModuleRole};
+use crate::manifest::{RouteId, RouteSpec, validate_module_name, Manifest, ManifestError, ModuleRole};
 use crate::monitor::{read_alerts, ActionRequired, Alert};
 use crate::ollama::OllamaClient;
 use crate::runtime::{RunError, Runtime, RuntimeConfig};
@@ -19,6 +19,7 @@ use std::sync::Arc;
 
 #[derive(Debug, Clone)]
 pub struct PostmortemContext {
+    pub route: RouteId,
     pub alert: Alert,
     pub events: Vec<Event>,
     pub spec_markdown: String,
@@ -385,7 +386,6 @@ pub fn run_postmortem(
     state_dir: &Path,
     alert_id: Option<uuid::Uuid>,
     handler_dir: &Path,
-    spec_path: &Path,
     wit_dir: &Path,
     guards_work_dir: &Path,
     target_dir: Option<&Path>,
@@ -400,12 +400,22 @@ pub fn run_postmortem(
         .filter(|e| e.run_id == alert.run_id)
         .collect();
 
-    let spec_markdown = std::fs::read_to_string(spec_path).unwrap_or_default();
+    let route = read_route_spec(handler_dir)?;
+    if let Some(alerted) = alert.route.as_deref() {
+        anyhow::ensure!(
+            alerted == route.id().to_string(),
+            "alert is for {alerted}, but {} serves {}",
+            handler_dir.display(),
+            route.id()
+        );
+    }
+    let spec_markdown = read_handler_spec(&route)?;
     let handler_source =
         std::fs::read_to_string(handler_dir.join("src").join("lib.rs")).unwrap_or_default();
     let wit = std::fs::read_to_string(wit_dir.join("modwarden.wit")).unwrap_or_default();
 
     let ctx = PostmortemContext {
+        route: route.id(),
         alert: alert.clone(),
         events,
         spec_markdown,
@@ -425,7 +435,7 @@ pub fn run_postmortem(
     let runtime = Runtime::new(RuntimeConfig {
         state_dir: state_dir.to_path_buf(),
     })?;
-    let canaries = read_route_canaries(handler_dir)?;
+    let canaries = canonical_canaries(&route)?;
     let canary_refs: Vec<&str> = canaries.iter().map(String::as_str).collect();
     let decision = admit_verified_guard(
         &runtime,
@@ -439,7 +449,7 @@ pub fn run_postmortem(
     let mut pipeline_version = None;
     if let (AdmissionDecision::Admit { .. }, Some(url)) = (&decision, server_url) {
         let attach_url = format!("{}/admin/pipeline/guards", url.trim_end_matches('/'));
-        let payload = json!({ "module_dir": guard_dir }).to_string();
+        let payload = json!({ "module_dir": guard_dir, "route": route.id().to_string() }).to_string();
         let resp = ureq::post(&attach_url)
             .set("Content-Type", "application/json")
             .send_string(&payload)
@@ -457,12 +467,21 @@ pub fn run_postmortem(
     })
 }
 
-/// Valid bodies from the handler's `[route]`, canonicalized like live requests.
-pub fn read_route_canaries(handler_dir: &Path) -> anyhow::Result<Vec<String>> {
-    let manifest = Manifest::load(&handler_dir.join("module.toml"))?;
-    let route = manifest
+/// Reads the `[route]` a handler directory declares.
+pub fn read_route_spec(handler_dir: &Path) -> anyhow::Result<RouteSpec> {
+    Manifest::load(&handler_dir.join("module.toml"))?
         .route
-        .context("handler module.toml declares no [route]")?;
+        .context("handler module.toml declares no [route]")
+}
+
+/// Reads the specification a route promises to honour.
+pub fn read_handler_spec(route: &RouteSpec) -> anyhow::Result<String> {
+    std::fs::read_to_string(&route.spec)
+        .with_context(|| format!("failed to read spec {}", route.spec))
+}
+
+/// The route's valid sample bodies, canonicalized like live requests.
+pub fn canonical_canaries(route: &RouteSpec) -> anyhow::Result<Vec<String>> {
     route
         .canaries
         .iter()

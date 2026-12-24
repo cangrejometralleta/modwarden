@@ -65,7 +65,7 @@ try {
         Start-Sleep -Milliseconds 200
     }
     if (-not $Ready) { throw "Server failed to start on 127.0.0.1:3098" }
-    Write-Host "    Health (BEFORE): $($h0 | ConvertTo-Json -Compress)"
+    Write-Host "    Health (BEFORE): $($h0 | ConvertTo-Json -Depth 5 -Compress)"
 
     Write-Host "==> 3. Starting continuous background valid traffic (POST /hello {`"name`":`"joaco`"})"
     $OkFile = Join-Path $OutDir "valid_ok.count"
@@ -113,18 +113,18 @@ try {
         $OkNow = [int](Get-Content $OkFile)
         $FailNow = [int](Get-Content $FailFile)
 
-        if ($h.pipeline_version -ge 2) {
+        if ($h.pipelines[0].pipeline_version -ge 2) {
             $Sw.Stop()
             $Patched = $true
-            Write-Host ("    [t={0,5:N1}s | gen={1} | valid_ok={2,4} | valid_failed={3}] HOT-PATCH ACTIVE -> guards={4}" -f $Sw.Elapsed.TotalSeconds, $h.pipeline_version, $OkNow, $FailNow, ($h.guards -join ","))
-            Add-Content -Path $TimelinePath -Value (@{ t_s = [math]::Round($Sw.Elapsed.TotalSeconds, 2); phase = "hot_patch_swapped"; pipeline_version = $h.pipeline_version; guards = $h.guards; valid_ok = $OkNow; valid_failed = $FailNow } | ConvertTo-Json -Compress)
+            Write-Host ("    [t={0,5:N1}s | gen={1} | valid_ok={2,4} | valid_failed={3}] HOT-PATCH ACTIVE -> guards={4}" -f $Sw.Elapsed.TotalSeconds, $h.pipelines[0].pipeline_version, $OkNow, $FailNow, ($h.pipelines[0].guards -join ","))
+            Add-Content -Path $TimelinePath -Value (@{ t_s = [math]::Round($Sw.Elapsed.TotalSeconds, 2); phase = "hot_patch_swapped"; pipeline_version = $h.pipelines[0].pipeline_version; guards = $h.pipelines[0].guards; valid_ok = $OkNow; valid_failed = $FailNow } | ConvertTo-Json -Compress)
             break
         }
 
         if (($sec % 20) -eq 0) {
             $p = Send-ExploitProbe
-            Write-Host ("    [t={0,5:N1}s | gen={1} | valid_ok={2,4} | valid_failed={3}] EXPOSURE WINDOW PROBE -> HTTP {4} (coalesced, LLM synthesizing...)" -f $Sw.Elapsed.TotalSeconds, $h.pipeline_version, $OkNow, $FailNow, $p.Status)
-            Add-Content -Path $TimelinePath -Value (@{ t_s = [math]::Round($Sw.Elapsed.TotalSeconds, 2); phase = "exposure_window_probe"; pipeline_version = $h.pipeline_version; valid_ok = $OkNow; valid_failed = $FailNow; exploit_status = $p.Status; exploit_body = $p.Body } | ConvertTo-Json -Compress)
+            Write-Host ("    [t={0,5:N1}s | gen={1} | valid_ok={2,4} | valid_failed={3}] EXPOSURE WINDOW PROBE -> HTTP {4} (coalesced, LLM synthesizing...)" -f $Sw.Elapsed.TotalSeconds, $h.pipelines[0].pipeline_version, $OkNow, $FailNow, $p.Status)
+            Add-Content -Path $TimelinePath -Value (@{ t_s = [math]::Round($Sw.Elapsed.TotalSeconds, 2); phase = "exposure_window_probe"; pipeline_version = $h.pipelines[0].pipeline_version; valid_ok = $OkNow; valid_failed = $FailNow; exploit_status = $p.Status; exploit_body = $p.Body } | ConvertTo-Json -Compress)
         }
     }
 

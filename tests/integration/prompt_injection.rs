@@ -14,7 +14,7 @@ use modwarden::postmortem::{
 };
 use modwarden::runtime::caps::seed_demo_hello_kv;
 use modwarden::runtime::{Runtime, RuntimeConfig};
-use modwarden::server::{router, PipelineHandle, ServerState};
+use modwarden::server::{router, PipelineTable, ServerState};
 use modwarden::shield::{detect_injection_attempt, scrub_untrusted_snippet, MAX_PROMPT_SNIPPET_BYTES};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -81,7 +81,7 @@ fn stage_hello_and_trigger_exploit(
         .unwrap(),
     );
     let handler = rt.load_admitted(&dir).unwrap();
-    let pipeline = Arc::new(PipelineHandle::new(handler));
+    let table = Arc::new(PipelineTable::open(vec![handler.into()]).unwrap());
     let monitor = Arc::new(Monitor::new(
         state_dir.path(),
         store,
@@ -91,7 +91,7 @@ fn stage_hello_and_trigger_exploit(
 
     let app = router(Arc::new(ServerState {
         runtime: rt,
-        pipeline,
+        table,
         monitor,
         sink,
     }));
@@ -139,6 +139,7 @@ fn shield_redacts_injection_markers_and_context_stuffing_and_adds_nonce_sandwich
             detail: "sensitive KV key access: secret:api_token".to_string(),
             trigger_input: Some(attack.to_string()),
             action_required: ActionRequired::PostmortemRemediation,
+            route: Some("POST /hello".to_string()),
         },
         events: vec![Event {
             ts: Utc::now(),
@@ -150,6 +151,7 @@ fn shield_redacts_injection_markers_and_context_stuffing_and_adds_nonce_sandwich
                 decision: CallDecision::Allowed,
             },
         }],
+        route: "POST /hello".parse().unwrap(),
         spec_markdown: "# Spec I1".to_string(),
         handler_source: "fn run() {}".to_string(),
         wit: "world module {}".to_string(),
@@ -234,7 +236,6 @@ async fn noop_injected_guard_is_rejected_by_counterexample_gate_and_never_attach
                 &state_path,
                 None,
                 &hello_dir,
-                &root.join("docs/hello-spec.md"),
                 &root.join("wit"),
                 &guards_path,
                 Some(&shared_target),
@@ -293,7 +294,6 @@ async fn dos_injected_guard_is_rejected_by_canary_gate() {
                 &state_path,
                 None,
                 &hello_dir,
-                &root.join("docs/hello-spec.md"),
                 &root.join("wit"),
                 &guards_path,
                 Some(&shared_target),
@@ -356,7 +356,6 @@ async fn mutating_and_trapping_guards_are_rejected_by_behavioral_gate() {
                 &state_path,
                 None,
                 &hello_c,
-                &root_c.join("docs/hello-spec.md"),
                 &root_c.join("wit"),
                 &guards_path,
                 Some(&target_c),
@@ -386,7 +385,6 @@ async fn mutating_and_trapping_guards_are_rejected_by_behavioral_gate() {
                 &state_path,
                 None,
                 &hello_dir,
-                &root.join("docs/hello-spec.md"),
                 &root.join("wit"),
                 &guards_path,
                 Some(&shared_target),

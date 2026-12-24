@@ -25,7 +25,7 @@ pub type Handler = Arc<dyn Fn(Request) -> Response + Send + Sync>;
 #[derive(Clone)]
 pub struct Route {
     pub method: &'static str,
-    pub pattern: &'static str,
+    pub pattern: String,
     pub handle: Handler,
 }
 

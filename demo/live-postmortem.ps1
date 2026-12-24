@@ -56,11 +56,11 @@ try {
     $Patched = $false
     for ($i = 0; $i -lt 60; $i++) {
         $HealthAfter = Invoke-RestMethod -Uri "http://127.0.0.1:3099/health" -Method Get
-        if ($HealthAfter.pipeline_version -eq 2) { $Patched = $true; break }
+        if ($HealthAfter.pipelines[0].pipeline_version -eq 2) { $Patched = $true; break }
         Start-Sleep -Milliseconds 250
     }
     if (-not $Patched) { throw "Auto-postmortem did not advance pipeline_version to 2 in time" }
-    Write-Host "    Pipeline auto-upgraded: $($HealthAfter | ConvertTo-Json -Compress)"
+    Write-Host "    Pipeline auto-upgraded: $($HealthAfter | ConvertTo-Json -Depth 5 -Compress)"
 
     Write-Host "==> 6. Deterministic alerts recorded"
     & $Bin --state $StateDir alerts

@@ -8,7 +8,7 @@ use modwarden::monitor::{Monitor, DEFAULT_BASELINE_RUNS};
 use modwarden::postmortem::{run_postmortem, SpecGuardPostmortem};
 use modwarden::runtime::caps::seed_demo_hello_kv;
 use modwarden::runtime::{Runtime, RuntimeConfig};
-use modwarden::server::{router, PipelineHandle, ServerState};
+use modwarden::server::{router, PipelineTable, ServerState};
 use modwarden::transport::MAX_BODY_BYTES;
 use serde_json::{json, Value};
 use std::io::{Read, Write};
@@ -205,7 +205,7 @@ async fn cat_and_mouse_chained_lifecycle_and_seeded_fuzz_suite() {
         .unwrap(),
     );
     let handler = rt.load_admitted(&hello_dir).unwrap();
-    let pipeline = Arc::new(PipelineHandle::new(handler));
+    let table = Arc::new(PipelineTable::open(vec![handler.into()]).unwrap());
     let monitor = Arc::new(Monitor::new(
         state_dir.path(),
         store,
@@ -215,7 +215,7 @@ async fn cat_and_mouse_chained_lifecycle_and_seeded_fuzz_suite() {
 
     let app = router(Arc::new(ServerState {
         runtime: rt,
-        pipeline,
+        table,
         monitor,
         sink,
     }));
@@ -233,7 +233,10 @@ async fn cat_and_mouse_chained_lifecycle_and_seeded_fuzz_suite() {
         assert_eq!(h1.status, 200);
         assert_eq!(h1.nosniff, "nosniff");
         let h1_json: Value = serde_json::from_slice(&h1.body).unwrap();
-        assert_eq!(h1_json, json!({"status": "ok", "pipeline_version": 1, "guards": []}));
+        assert_eq!(
+            h1_json,
+            json!({"status": "ok", "pipelines": [{"route": "POST /hello", "pipeline_version": 1, "guards": []}]})
+        );
 
         for (m, p) in [
             ("GET", "/does-not-exist"),
@@ -250,7 +253,7 @@ async fn cat_and_mouse_chained_lifecycle_and_seeded_fuzz_suite() {
             addr,
             "POST",
             "/admin/pipeline/guards",
-            json!({"module_dir": unadmitted_dir}).to_string().as_bytes(),
+            json!({"module_dir": unadmitted_dir, "route": "POST /hello"}).to_string().as_bytes(),
         );
         assert_failure_envelope(&r_unadmitted, Some(403), "unadmitted attach");
 
@@ -258,7 +261,7 @@ async fn cat_and_mouse_chained_lifecycle_and_seeded_fuzz_suite() {
             addr,
             "POST",
             "/admin/pipeline/guards",
-            json!({"module_dir": hello_dir}).to_string().as_bytes(),
+            json!({"module_dir": hello_dir, "route": "POST /hello"}).to_string().as_bytes(),
         );
         assert_failure_envelope(&r_handler, Some(400), "handler attach");
 
@@ -288,7 +291,6 @@ async fn cat_and_mouse_chained_lifecycle_and_seeded_fuzz_suite() {
             state_dir.path(),
             None,
             &hello_dir,
-            &root.join("docs/hello-spec.md"),
             &root.join("wit"),
             guards_tmp.path(),
             Some(&shared_target),
@@ -302,8 +304,8 @@ async fn cat_and_mouse_chained_lifecycle_and_seeded_fuzz_suite() {
 
         let h2 = send_raw_http(addr, "GET", "/health", b"");
         let h2_json: Value = serde_json::from_slice(&h2.body).unwrap();
-        assert_eq!(h2_json["pipeline_version"], 2);
-        assert_eq!(h2_json["guards"].as_array().unwrap().len(), 1);
+        assert_eq!(h2_json["pipelines"][0]["pipeline_version"], 2);
+        assert_eq!(h2_json["pipelines"][0]["guards"].as_array().unwrap().len(), 1);
 
         // 3. Post-patch v2 strict contract checks (openapi-after-patch.yaml)
         for bad_name in [

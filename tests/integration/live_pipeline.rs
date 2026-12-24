@@ -7,7 +7,7 @@ use modwarden::events::MemorySink;
 use modwarden::monitor::{read_alerts, Monitor, DEFAULT_BASELINE_RUNS};
 use modwarden::runtime::caps::seed_demo_hello_kv;
 use modwarden::runtime::{Runtime, RuntimeConfig};
-use modwarden::server::{router, PipelineHandle, ServerState};
+use modwarden::server::{router, PipelineTable, ServerState};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -51,7 +51,7 @@ async fn start_test_server(
     );
     let store = AdmissionStore::open(state_dir.path()).unwrap();
     let handler = rt.load_admitted(handler_dir).unwrap();
-    let pipeline = Arc::new(PipelineHandle::new(handler));
+    let table = Arc::new(PipelineTable::open(vec![handler.into()]).unwrap());
     let monitor = Arc::new(Monitor::new(
         state_dir.path(),
         store,
@@ -61,7 +61,7 @@ async fn start_test_server(
 
     let state = Arc::new(ServerState {
         runtime: rt,
-        pipeline,
+        table,
         monitor,
         sink,
     });
@@ -144,7 +144,7 @@ async fn rejects_unadmitted_or_non_guard_on_admin_attach() {
     // 1. Unadmitted guard -> 403
     let status1 = tokio::task::spawn_blocking({
         let url = format!("{base_url}/admin/pipeline/guards");
-        let body = serde_json::json!({ "module_dir": unadmitted_guard }).to_string();
+        let body = serde_json::json!({ "module_dir": unadmitted_guard, "route": "POST /hello" }).to_string();
         move || {
             ureq::post(&url)
                 .set("Content-Type", "application/json")
@@ -159,7 +159,7 @@ async fn rejects_unadmitted_or_non_guard_on_admin_attach() {
     // 2. Admitted handler (not role = "guard") -> 400
     let status2 = tokio::task::spawn_blocking({
         let url = format!("{base_url}/admin/pipeline/guards");
-        let body = serde_json::json!({ "module_dir": hello_dir }).to_string();
+        let body = serde_json::json!({ "module_dir": hello_dir, "route": "POST /hello" }).to_string();
         move || {
             ureq::post(&url)
                 .set("Content-Type", "application/json")
@@ -221,7 +221,7 @@ async fn zero_downtime_under_concurrent_load_during_guard_hot_attach() {
     // Hot-attach guard mid-flight
     let attach_resp: serde_json::Value = tokio::task::spawn_blocking({
         let url = format!("{base_url}/admin/pipeline/guards");
-        let body = serde_json::json!({ "module_dir": guard_dir }).to_string();
+        let body = serde_json::json!({ "module_dir": guard_dir, "route": "POST /hello" }).to_string();
         move || {
             let r = ureq::post(&url)
                 .set("Content-Type", "application/json")
@@ -250,8 +250,8 @@ async fn zero_downtime_under_concurrent_load_during_guard_hot_attach() {
     })
     .await
     .unwrap();
-    assert_eq!(health["pipeline_version"], 2);
-    assert_eq!(health["guards"], serde_json::json!(["guard-template"]));
+    assert_eq!(health["pipelines"][0]["pipeline_version"], 2);
+    assert_eq!(health["pipelines"][0]["guards"], serde_json::json!(["guard-template"]));
 }
 
 #[tokio::test]
@@ -341,7 +341,7 @@ async fn unknown_fields_are_rejected_and_responses_include_nosniff_header() {
     let (admin_status, admin_body) = tokio::task::spawn_blocking({
         let url = format!("{base_url}/admin/pipeline/guards");
         let payload = serde_json::json!({
-            "module_dir": hello_dir,
+            "module_dir": hello_dir, "route": "POST /hello",
             "extra": true
         })
         .to_string();
@@ -419,7 +419,7 @@ async fn zero_downtime_hot_replaces_handler_and_clears_patch_guards() {
     // 2. Attach patch guard on v1 (pipeline_version = 2)
     let attach_resp: serde_json::Value = tokio::task::spawn_blocking({
         let url = format!("{base_url}/admin/pipeline/guards");
-        let body = serde_json::json!({ "module_dir": guard_dir }).to_string();
+        let body = serde_json::json!({ "module_dir": guard_dir, "route": "POST /hello" }).to_string();
         move || {
             ureq::post(&url)
                 .set("Content-Type", "application/json")
@@ -515,7 +515,44 @@ async fn zero_downtime_hot_replaces_handler_and_clears_patch_guards() {
     })
     .await
     .unwrap();
-    assert_eq!(state_resp["pipeline_version"], 3);
-    assert_eq!(state_resp["handler"]["version"], "0.2.0");
-    assert_eq!(state_resp["guards"].as_array().unwrap().len(), 0);
+    assert_eq!(state_resp["pipelines"][0]["pipeline_version"], 3);
+    assert_eq!(state_resp["pipelines"][0]["handler"]["version"], "0.2.0");
+    assert_eq!(state_resp["pipelines"][0]["guards"].as_array().unwrap().len(), 0);
+}
+
+#[tokio::test]
+async fn attach_refuses_malformed_and_unserved_routes() {
+    let state_dir = TempDir::new().unwrap();
+    let mod_tmp = TempDir::new().unwrap();
+    let hello_dir = stage_built_guest("hello", "hello", &mod_tmp, "hello");
+    let guard_dir = stage_built_guest("_template", "guard-template", &mod_tmp, "guard");
+    let store = AdmissionStore::open(state_dir.path()).unwrap();
+    admit(&hello_dir, &FakeReviewer(Verdict::Approve), &store, false).unwrap();
+    admit(&guard_dir, &FakeReviewer(Verdict::Approve), &store, false).unwrap();
+    let (base_url, _) = start_test_server(&state_dir, &hello_dir).await;
+
+    tokio::task::spawn_blocking(move || {
+        for (route, expected) in [("put /profile", 400), ("/profile", 400), ("PUT /nope", 404)] {
+            let body = serde_json::json!({ "module_dir": guard_dir, "route": route }).to_string();
+            let err = ureq::post(&format!("{base_url}/admin/pipeline/guards"))
+                .set("Content-Type", "application/json")
+                .send_string(&body)
+                .unwrap_err();
+            assert!(
+                matches!(err, ureq::Error::Status(code, _) if code == expected),
+                "{route}: {err}"
+            );
+            let health = ureq::get(&format!("{base_url}/health"))
+                .call()
+                .unwrap()
+                .into_string()
+                .unwrap();
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&health).unwrap()["pipelines"],
+                serde_json::json!([{"route": "POST /hello", "pipeline_version": 1, "guards": []}])
+            );
+        }
+    })
+    .await
+    .unwrap();
 }

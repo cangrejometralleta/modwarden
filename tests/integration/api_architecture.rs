@@ -4,7 +4,7 @@ use modwarden::admission::admit;
 use modwarden::admission::review::{FakeReviewer, Verdict};
 use modwarden::admission::store::AdmissionStore;
 use modwarden::app::providers::{LoadedModule, ModuleHost};
-use modwarden::app::service::{PipelineHandle, PipelineService};
+use modwarden::app::service::{PipelineService, PipelineState, PipelineTable};
 use modwarden::app::validation::canonicalize_object;
 use modwarden::app::status::{
     read_fault_status, STATUS_BAD_REQUEST, STATUS_FORBIDDEN, STATUS_INTERNAL_ERROR,
@@ -16,7 +16,7 @@ use modwarden::faults::{
     report_unavailable_provider, report_unexpected_fault, Fault, INTERNAL_REASON,
 };
 use modwarden::handler::PipelineDoor;
-use modwarden::manifest::ModuleRole;
+use modwarden::manifest::{ModuleRole, RouteId, RouteMethod, RouteSpec};
 use modwarden::monitor::{Monitor, DEFAULT_BASELINE_RUNS};
 use modwarden::runtime::caps::seed_demo_hello_kv;
 use modwarden::runtime::host_wasm::WasmModuleHost;
@@ -82,7 +82,7 @@ fn pipeline_door_libretto_runs_without_http_server_and_refuses_unknown_routes() 
         .unwrap(),
     );
     let handler = runtime.load_admitted(&hello_dir).unwrap();
-    let pipeline = Arc::new(PipelineHandle::new(handler));
+    let table = Arc::new(PipelineTable::open(vec![handler.into()]).unwrap());
     let monitor = Arc::new(Monitor::new(
         state_dir.path(),
         store,
@@ -94,7 +94,7 @@ fn pipeline_door_libretto_runs_without_http_server_and_refuses_unknown_routes() 
         sink: Arc::new(MemorySink::new()),
     });
     let door = PipelineDoor {
-        service: Arc::new(PipelineService { host, pipeline }),
+        service: Arc::new(PipelineService { host, table }),
     };
     let libretto = door.declare_pipeline_routes();
 
@@ -203,6 +203,7 @@ impl ModuleHost for FakeModuleHost {
     fn run_module(
         &self,
         module: &LoadedModule,
+        _route: &RouteId,
         input: &str,
         _trigger: &str,
     ) -> Result<String, Fault> {
@@ -213,53 +214,89 @@ impl ModuleHost for FakeModuleHost {
     }
 }
 
+fn route_spec(method: RouteMethod, path: &str) -> RouteSpec {
+    RouteSpec {
+        method,
+        path: path.to_string(),
+        spec: "docs/hello-spec.md".to_string(),
+        canaries: vec!["{}".to_string()],
+    }
+}
+
+fn register_handler(
+    host: &FakeModuleHost,
+    dir_key: &str,
+    method: RouteMethod,
+    path: &str,
+    version: &str,
+    logic: impl Fn(&str) -> Result<String, Fault> + Send + Sync + 'static,
+) -> LoadedModule {
+    let loaded = host
+        .register_module(dir_key, "hello", version, ModuleRole::Handler, dir_key, logic)
+        .with_route(route_spec(method, path));
+    host.admitted
+        .lock()
+        .unwrap()
+        .insert(dir_key.to_string(), loaded.clone());
+    loaded
+}
+
+fn register_guard(host: &FakeModuleHost, dir_key: &str, sha256: &str) {
+    host.register_module(dir_key, "trim-guard", "0.1.0", ModuleRole::Guard, sha256, |input| {
+        Ok(input.trim().to_string())
+    });
+}
+
+fn open_service(host: Arc<FakeModuleHost>, handlers: Vec<LoadedModule>) -> PipelineService {
+    PipelineService {
+        host,
+        table: Arc::new(PipelineTable::open(handlers).unwrap()),
+    }
+}
+
+fn hello_route() -> RouteId {
+    "POST /hello".parse().unwrap()
+}
+
+fn profile_route() -> RouteId {
+    "PUT /profile".parse().unwrap()
+}
+
+fn read_state(service: &PipelineService, route: &RouteId) -> PipelineState {
+    service
+        .read_pipeline_state()
+        .into_iter()
+        .find(|state| &state.route == route)
+        .unwrap()
+}
+
 #[test]
 fn pipeline_service_swaps_guards_and_replaces_handler_live_without_wasmtime() {
     let host = Arc::new(FakeModuleHost::default());
-    let v1 = host.register_module(
-        "mods/hello-v1",
-        "hello",
-        "0.1.0",
-        ModuleRole::Handler,
-        "sha-v1",
-        |input| Ok(format!("v1:{input}")),
-    );
-    host.register_module(
-        "mods/trim-guard",
-        "trim-guard",
-        "0.1.0",
-        ModuleRole::Guard,
-        "sha-guard",
-        |input| Ok(input.trim().to_string()),
-    );
-    host.register_module(
-        "mods/hello-v2",
-        "hello",
-        "0.2.0",
-        ModuleRole::Handler,
-        "sha-v2",
-        |input| Ok(format!("v2:{}", input.trim())),
-    );
+    let v1 = register_handler(&host, "mods/hello-v1", RouteMethod::Post, "/hello", "0.1.0", |i| {
+        Ok(format!("v1:{i}"))
+    });
+    register_handler(&host, "mods/hello-v2", RouteMethod::Post, "/hello", "0.2.0", |i| {
+        Ok(format!("v2:{}", i.trim()))
+    });
+    register_guard(&host, "mods/trim-guard", "sha-guard");
+    let service = open_service(host.clone(), vec![v1]);
+    let route = hello_route();
 
-    let service = PipelineService {
-        host: host.clone(),
-        pipeline: Arc::new(PipelineHandle::new(v1)),
-    };
-
-    assert_eq!(service.greet_hello_caller("  joaco  ").unwrap(), "v1:  joaco  ");
+    assert_eq!(service.run_route(&route, "  joaco  ").unwrap(), "v1:  joaco  ");
 
     let (ver_after_guard, attached) = service
-        .attach_admitted_guard(Path::new("mods/trim-guard"))
+        .attach_admitted_guard(&route, Path::new("mods/trim-guard"))
         .unwrap();
     assert_eq!(ver_after_guard, 2);
     assert_eq!(attached, "trim-guard");
-    assert_eq!(service.greet_hello_caller("  joaco  ").unwrap(), "v1:joaco");
+    assert_eq!(service.run_route(&route, "  joaco  ").unwrap(), "v1:joaco");
 
     host.mark_quarantined("sha-guard");
-    let (health_ver, active_guards) = service.read_active_health();
-    assert_eq!(health_ver, 2);
-    assert!(active_guards.is_empty());
-    assert_eq!(service.greet_hello_caller("  joaco  ").unwrap(), "v1:  joaco  ");
+    let health = service.read_active_health();
+    assert_eq!(health[0].version, 2);
+    assert!(health[0].guards.is_empty());
+    assert_eq!(service.run_route(&route, "  joaco  ").unwrap(), "v1:  joaco  ");
 
     let (ver_after_replace, replaced) = service
         .replace_admitted_handler(Path::new("mods/hello-v2"))
@@ -267,38 +304,67 @@ fn pipeline_service_swaps_guards_and_replaces_handler_live_without_wasmtime() {
     assert_eq!(ver_after_replace, 3);
     assert_eq!(replaced, "hello");
 
-    let state = service.read_pipeline_state();
+    let state = read_state(&service, &route);
     assert_eq!(state.version, 3);
     assert_eq!(state.handler_version, "0.2.0");
-    assert_eq!(state.handler_sha256, "sha-v2");
+    assert_eq!(state.handler_sha256, "mods/hello-v2");
     assert!(state.guards.is_empty());
-    assert_eq!(service.greet_hello_caller("  joaco  ").unwrap(), "v2:joaco");
+    assert_eq!(service.run_route(&route, "  joaco  ").unwrap(), "v2:joaco");
+}
+
+#[test]
+fn guard_and_replacement_touch_only_their_route() {
+    let host = Arc::new(FakeModuleHost::default());
+    let echo = |i: &str| Ok(i.to_string());
+    let hello = register_handler(&host, "mods/hello", RouteMethod::Post, "/hello", "0.1.0", echo);
+    let profile =
+        register_handler(&host, "mods/profile", RouteMethod::Put, "/profile", "0.1.0", echo);
+    register_handler(&host, "mods/hello-v2", RouteMethod::Post, "/hello", "0.2.0", echo);
+    register_handler(&host, "mods/other", RouteMethod::Post, "/other", "0.1.0", echo);
+    register_guard(&host, "mods/guard", "sha-guard");
+    let service = open_service(host, vec![hello, profile]);
+
+    let (version, _) = service
+        .attach_admitted_guard(&profile_route(), Path::new("mods/guard"))
+        .unwrap();
+    assert_eq!(version, 2);
+    assert_eq!(read_state(&service, &hello_route()).version, 1);
+    service
+        .replace_admitted_handler(Path::new("mods/hello-v2"))
+        .unwrap();
+    assert_eq!(read_state(&service, &profile_route()).version, 2);
+    assert_eq!(read_state(&service, &profile_route()).guards.len(), 1);
+    let err = service
+        .replace_admitted_handler(Path::new("mods/other"))
+        .unwrap_err();
+    assert_eq!(read_fault_status(&err), STATUS_NOT_FOUND);
+}
+
+#[test]
+fn pipeline_table_refuses_empty_duplicate_and_routeless_handlers() {
+    let host = Arc::new(FakeModuleHost::default());
+    let echo = |i: &str| Ok(i.to_string());
+    let hello = register_handler(&host, "mods/hello", RouteMethod::Post, "/hello", "0.1.0", echo);
+    let routeless = host.register_module(
+        "mods/routeless",
+        "routeless",
+        "0.1.0",
+        ModuleRole::Handler,
+        "sha-r",
+        echo,
+    );
+    assert!(PipelineTable::open(vec![hello.clone(), hello]).is_err());
+    assert!(PipelineTable::open(vec![routeless]).is_err());
+    assert!(PipelineTable::open(vec![]).is_err());
 }
 
 #[test]
 fn pipeline_service_refuses_wrong_roles_and_unadmitted_modules_through_provider() {
     let host = Arc::new(FakeModuleHost::default());
-    let v1 = host.register_module(
-        "mods/hello-v1",
-        "hello",
-        "0.1.0",
-        ModuleRole::Handler,
-        "sha-v1",
-        |input| Ok(input.to_string()),
-    );
-    host.register_module(
-        "mods/guard-1",
-        "guard-1",
-        "0.1.0",
-        ModuleRole::Guard,
-        "sha-g1",
-        |input| Ok(input.to_string()),
-    );
-
-    let service = PipelineService {
-        host,
-        pipeline: Arc::new(PipelineHandle::new(v1)),
-    };
+    let echo = |i: &str| Ok(i.to_string());
+    let v1 = register_handler(&host, "mods/hello-v1", RouteMethod::Post, "/hello", "0.1.0", echo);
+    register_guard(&host, "mods/guard-1", "sha-g1");
+    let service = open_service(host, vec![v1]);
 
     let unadmitted = service
         .replace_admitted_handler(Path::new("mods/missing"))
@@ -306,7 +372,7 @@ fn pipeline_service_refuses_wrong_roles_and_unadmitted_modules_through_provider(
     assert_eq!(read_fault_status(&unadmitted), STATUS_FORBIDDEN);
 
     let handler_as_guard = service
-        .attach_admitted_guard(Path::new("mods/hello-v1"))
+        .attach_admitted_guard(&hello_route(), Path::new("mods/hello-v1"))
         .unwrap_err();
     assert_eq!(read_fault_status(&handler_as_guard), STATUS_BAD_REQUEST);
 

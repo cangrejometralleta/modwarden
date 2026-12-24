@@ -2,11 +2,15 @@ use crate::app::answers::answer_with;
 use crate::app::service::{PipelineService, PipelineState};
 use crate::app::status::STATUS_OK;
 use crate::app::validation::{read_canonical_object, read_json_body};
-use crate::faults::{report_missing_record, report_unexpected_fault, Fault};
+use crate::faults::{
+    refuse_invalid_input, report_missing_record, report_unexpected_fault, Fault,
+};
+use crate::manifest::RouteId;
 use crate::transport::{Libretto, Request, Route};
 use crate::wire::{
     AttachGuardBody, AttachGuardView, HealthView, PipelineGuardView,
-    PipelineHandlerView, PipelineView, ReplaceHandlerBody, ReplaceHandlerView,
+    PipelineHandlerView, PipelineView, ReplaceHandlerBody, ReplaceHandlerView, RouteHealthView,
+    RoutePipelineView,
 };
 use serde_json::Value;
 use std::path::Path;
@@ -23,75 +27,100 @@ pub struct PipelineDoor {
 }
 
 impl PipelineDoor {
-    /// Declares the complete API Libretto: every door, its happy status, and the unknown-route fallback.
+    /// Declares the complete API Libretto: one door per served route, the host's own doors,
+    /// and the unknown-route fallback.
     pub fn declare_pipeline_routes(&self) -> Libretto {
-        let h1 = self.clone();
-        let h2 = self.clone();
-        let h3 = self.clone();
-        let h4 = self.clone();
-        let h5 = self.clone();
-        let h6 = self.clone();
+        let health = self.clone();
+        let state = self.clone();
+        let attach = self.clone();
+        let replace = self.clone();
+        let unknown = self.clone();
+
+        let mut routes = vec![
+            Route {
+                method: "GET",
+                pattern: "/health".to_string(),
+                handle: answer_with(STATUS_OK, move |req| health.show_pipeline_health(req)),
+            },
+            Route {
+                method: "GET",
+                pattern: "/admin/pipeline".to_string(),
+                handle: answer_with(STATUS_OK, move |req| state.show_pipeline_state(req)),
+            },
+            Route {
+                method: "POST",
+                pattern: "/admin/pipeline/guards".to_string(),
+                handle: answer_with(STATUS_OK, move |req| attach.attach_pipeline_guard(req)),
+            },
+            Route {
+                method: "PUT",
+                pattern: "/admin/pipeline/handler".to_string(),
+                handle: answer_with(STATUS_OK, move |req| replace.replace_pipeline_handler(req)),
+            },
+        ];
+        routes.extend(self.service.table.list().map(|(id, _)| self.declare_business_route(id)));
 
         Libretto {
-            routes: vec![
-                Route {
-                    method: "GET",
-                    pattern: "/health",
-                    handle: answer_with(STATUS_OK, move |req| h1.show_pipeline_health(req)),
-                },
-                Route {
-                    method: "POST",
-                    pattern: "/hello",
-                    handle: answer_with(STATUS_OK, move |req| h2.greet_hello_caller(req)),
-                },
-                Route {
-                    method: "GET",
-                    pattern: "/admin/pipeline",
-                    handle: answer_with(STATUS_OK, move |req| h3.show_pipeline_state(req)),
-                },
-                Route {
-                    method: "POST",
-                    pattern: "/admin/pipeline/guards",
-                    handle: answer_with(STATUS_OK, move |req| h4.attach_pipeline_guard(req)),
-                },
-                Route {
-                    method: "PUT",
-                    pattern: "/admin/pipeline/handler",
-                    handle: answer_with(STATUS_OK, move |req| h5.replace_pipeline_handler(req)),
-                },
-            ],
-            unknown: answer_with(STATUS_OK, move |req| h6.refuse_unknown_route(req)),
+            routes,
+            unknown: answer_with(STATUS_OK, move |req| unknown.refuse_unknown_route(req)),
         }
     }
 
-    /// Shows active liveness and pipeline generation.
+    fn declare_business_route(&self, id: &RouteId) -> Route {
+        let door = self.clone();
+        let route = id.clone();
+        Route {
+            method: id.method.as_str(),
+            pattern: id.path.clone(),
+            handle: answer_with(STATUS_OK, move |req| door.serve_business_route(&route, req)),
+        }
+    }
+
+    /// Shows active liveness and every pipeline's generation.
     pub fn show_pipeline_health(&self, _req: Request) -> Result<HealthView, Fault> {
-        let (version, guards) = self.service.read_active_health();
+        let pipelines = self
+            .service
+            .read_active_health()
+            .into_iter()
+            .map(|health| RouteHealthView {
+                route: health.route.to_string(),
+                pipeline_version: health.version,
+                guards: health.guards,
+            })
+            .collect();
         Ok(HealthView {
             status: HEALTH_OK_STATUS.to_string(),
-            pipeline_version: version,
-            guards,
+            pipelines,
         })
     }
 
-    /// Greets a caller through the active Wasm guard-and-handler chain.
-    pub fn greet_hello_caller(&self, req: Request) -> Result<Value, Fault> {
+    /// Sends a canonical body through one route's Wasm guard-and-handler chain.
+    pub fn serve_business_route(&self, route: &RouteId, req: Request) -> Result<Value, Fault> {
         let body = read_canonical_object(&req)?;
-        read_guest_object(&self.service.greet_hello_caller(&body)?)
+        read_guest_object(&self.service.run_route(route, &body)?)
     }
 
-    /// Shows administrative metadata for the active handler and attached guards.
+    /// Shows administrative metadata for every handler and its attached guards.
     pub fn show_pipeline_state(&self, _req: Request) -> Result<PipelineView, Fault> {
-        let state = self.service.read_pipeline_state();
-        Ok(render_pipeline_view(state))
+        let pipelines = self
+            .service
+            .read_pipeline_state()
+            .into_iter()
+            .map(render_pipeline_view)
+            .collect();
+        Ok(PipelineView { pipelines })
     }
 
     /// Hot-attaches an admitted guard module to the live pipeline.
     pub fn attach_pipeline_guard(&self, req: Request) -> Result<AttachGuardView, Fault> {
         let body: AttachGuardBody = read_json_body(&req)?;
+        let route: RouteId = body
+            .route
+            .parse()
+            .map_err(|_| refuse_invalid_input("route must look like \"PUT /profile\""))?;
         let (version, attached) = self
             .service
-            .attach_admitted_guard(Path::new(&body.module_dir))?;
+            .attach_admitted_guard(&route, Path::new(&body.module_dir))?;
         Ok(AttachGuardView {
             pipeline_version: version,
             attached,
@@ -124,7 +153,7 @@ fn read_guest_object(output: &str) -> Result<Value, Fault> {
         .ok_or_else(report_unexpected_fault)
 }
 
-fn render_pipeline_view(state: PipelineState) -> PipelineView {
+fn render_pipeline_view(state: PipelineState) -> RoutePipelineView {
     let guards = state
         .guards
         .into_iter()
@@ -136,7 +165,8 @@ fn render_pipeline_view(state: PipelineState) -> PipelineView {
         })
         .collect();
 
-    PipelineView {
+    RoutePipelineView {
+        route: state.route.to_string(),
         pipeline_version: state.version,
         handler: PipelineHandlerView {
             name: state.handler_name,

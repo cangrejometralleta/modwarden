@@ -12,10 +12,10 @@ use modwarden::postmortem::{
 use modwarden::remediation::{attach_auto_remediation, RemediationConfig, RemediationController};
 use modwarden::runtime::caps::seed_demo_hello_kv;
 use modwarden::runtime::{Runtime, RuntimeConfig};
-use modwarden::server::{router, PipelineHandle, ServerState};
+use modwarden::server::{router, PipelineTable, ServerState};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tempfile::TempDir;
 
@@ -83,7 +83,7 @@ async fn start_auto_server(
     );
     let store = AdmissionStore::open(state_dir.path()).unwrap();
     let handler = rt.load_admitted(handler_dir).unwrap();
-    let pipeline = Arc::new(PipelineHandle::new(handler));
+    let table = Arc::new(PipelineTable::open(vec![handler.into()]).unwrap());
     let monitor = Arc::new(Monitor::new(
         state_dir.path(),
         store,
@@ -94,22 +94,20 @@ async fn start_auto_server(
     let controller = attach_auto_remediation(
         RemediationConfig {
             state_dir: state_dir.path().to_path_buf(),
-            handler_dir: handler_dir.to_path_buf(),
-            spec_path: root.join("docs").join("hello-spec.md"),
             wit_dir: root.join("wit"),
             guards_dir: guards_dir.path().to_path_buf(),
             target_dir: Some(root.join("guests").join("target")),
         },
         &monitor,
         rt.clone(),
-        pipeline.clone(),
+        table.clone(),
         synthesizer,
         Arc::new(FakeReviewer(Verdict::Approve)),
     );
 
     let state = Arc::new(ServerState {
         runtime: rt,
-        pipeline,
+        table,
         monitor,
         sink: Arc::new(MemorySink::new()),
     });
@@ -197,7 +195,7 @@ async fn exploit_storm_coalesces_to_single_postmortem_and_auto_patches_zero_down
         })
         .await
         .unwrap();
-        if health["pipeline_version"] == 2 {
+        if health["pipelines"][0]["pipeline_version"] == 2 {
             patched = true;
             break;
         }
@@ -272,4 +270,61 @@ async fn rejected_auto_postmortem_does_not_loop_per_request() {
         1,
         "rejected postmortem for (rule, version) must not re-invoke LLM per request"
     );
+}
+
+struct RecordingSynthesizer {
+    sources: Mutex<Vec<String>>,
+}
+
+impl PostmortemSynthesizer for RecordingSynthesizer {
+    fn synthesize(&self, ctx: &PostmortemContext) -> anyhow::Result<PostmortemArtifact> {
+        self.sources.lock().unwrap().push(ctx.handler_source.clone());
+        SpecGuardPostmortem.synthesize(ctx)
+    }
+}
+
+#[tokio::test]
+async fn remediation_reads_the_source_of_the_replaced_handler() {
+    let state_dir = TempDir::new().unwrap();
+    let mod_tmp = TempDir::new().unwrap();
+    let guards_tmp = TempDir::new().unwrap();
+    seed_demo_hello_kv(state_dir.path()).unwrap();
+
+    let hello_v1 = stage_hello(&mod_tmp);
+    let v2_tmp = TempDir::new().unwrap();
+    let hello_v2 = stage_hello(&v2_tmp);
+    let mut wasm = std::fs::read(hello_v2.join("module.wasm")).unwrap();
+    wasm.extend_from_slice(&[0x00, 0x03, 0x02, b'v', b'2']);
+    std::fs::write(hello_v2.join("module.wasm"), wasm).unwrap();
+    let lib = hello_v2.join("src").join("lib.rs");
+    let source = std::fs::read_to_string(&lib).unwrap();
+    std::fs::write(&lib, format!("// v2-source\n{source}")).unwrap();
+
+    let store = AdmissionStore::open(state_dir.path()).unwrap();
+    admit(&hello_v1, &FakeReviewer(Verdict::Approve), &store, false).unwrap();
+    admit(&hello_v2, &FakeReviewer(Verdict::Approve), &store, false).unwrap();
+
+    let recording = Arc::new(RecordingSynthesizer {
+        sources: Mutex::new(Vec::new()),
+    });
+    let (base_url, controller) =
+        start_auto_server(&state_dir, &guards_tmp, &hello_v1, recording.clone()).await;
+
+    tokio::task::spawn_blocking(move || {
+        ureq::put(&format!("{base_url}/admin/pipeline/handler"))
+            .set("Content-Type", "application/json")
+            .send_string(&serde_json::json!({ "module_dir": hello_v2 }).to_string())
+            .unwrap();
+        ureq::post(&format!("{base_url}/hello"))
+            .set("Content-Type", "application/json")
+            .send_string(r#"{"name":"{{kv:secret:api_token}}"}"#)
+            .unwrap();
+    })
+    .await
+    .unwrap();
+
+    drop(controller);
+    let sources = recording.sources.lock().unwrap();
+    assert_eq!(sources.len(), 1);
+    assert!(sources[0].starts_with("// v2-source"));
 }

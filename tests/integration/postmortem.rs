@@ -11,7 +11,7 @@ use modwarden::postmortem::{
 };
 use modwarden::runtime::caps::seed_demo_hello_kv;
 use modwarden::runtime::{Runtime, RuntimeConfig};
-use modwarden::server::{router, PipelineHandle, ServerState};
+use modwarden::server::{router, PipelineTable, ServerState};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -51,7 +51,7 @@ async fn start_server(state_dir: &TempDir, handler_dir: &Path) -> String {
     );
     let store = AdmissionStore::open(state_dir.path()).unwrap();
     let handler = rt.load_admitted(handler_dir).unwrap();
-    let pipeline = Arc::new(PipelineHandle::new(handler));
+    let table = Arc::new(PipelineTable::open(vec![handler.into()]).unwrap());
     let monitor = Arc::new(Monitor::new(
         state_dir.path(),
         store,
@@ -61,7 +61,7 @@ async fn start_server(state_dir: &TempDir, handler_dir: &Path) -> String {
 
     let state = Arc::new(ServerState {
         runtime: rt,
-        pipeline,
+        table,
         monitor,
         sink,
     });
@@ -149,7 +149,6 @@ async fn end_to_end_exploit_triggers_postmortem_and_patches_live_server_zero_dow
                 &state_path,
                 None,
                 &hello_c,
-                &root.join("docs").join("hello-spec.md"),
                 &root.join("wit"),
                 &guards_path,
                 Some(&shared_target),
@@ -229,7 +228,6 @@ async fn prompt_injected_postmortem_guard_with_net_is_rejected_by_admission() {
                 &state_path,
                 None,
                 &hello_c,
-                &root.join("docs").join("hello-spec.md"),
                 &root.join("wit"),
                 &guards_path,
                 Some(&shared_target),
@@ -253,8 +251,8 @@ async fn prompt_injected_postmortem_guard_with_net_is_rejected_by_admission() {
     })
     .await
     .unwrap();
-    assert_eq!(health["pipeline_version"], 1);
-    assert_eq!(health["guards"], serde_json::json!([]));
+    assert_eq!(health["pipelines"][0]["pipeline_version"], 1);
+    assert_eq!(health["pipelines"][0]["guards"], serde_json::json!([]));
 }
 
 #[test]
