@@ -50,7 +50,7 @@ modwarden keeps the LLM out of the request path, so requests cost no LLM calls. 
 
 1. **Serve.** Requests run through a pipeline `[guard_1 … guard_k, handler]` of Wasm modules. A guard returns `Ok(input)` to pass the request on or `Err(reason)` to answer `400 Bad Request`.
 2. **Observe.** Every host call is allowed or denied by the manifest and written to `events.jsonl`.
-3. **Detect.** The deterministic monitor ([`docs/monitor-rules.md`](docs/monitor-rules.md)) quarantines misbehaving guards. For a handler exploit such as `sensitive-kv`, it raises an alert and keeps the handler online. Alerts for the same rule are coalesced into one LLM call.
+3. **Detect.** The deterministic monitor ([`docs/monitor-rules.md`](docs/monitor-rules.md)) quarantines misbehaving guards. For a handler exploit such as `sensitive-kv`, it raises an alert and keeps the handler online. Alerts for the same rule and route are coalesced into one LLM call.
 4. **Synthesize.** The postmortem agent receives the alert, the trace, the spec, and the handler source. It returns a report and the source of a zero-capability guard (`role = "guard"`, no `net`, no `kv`).
 5. **Verify.** The guard is built, then must pass static admission, the Wasmtime behavioral gate, and the LLM reviewer.
 6. **Hot-swap.** The pipeline is rebuilt as version `N+1` (either by prepending a guard or by replacing the admitted handler via `PUT /admin/pipeline/handler`) and the `Arc` pointer is swapped atomically. In-flight requests finish on version `N` and new ones use `N+1`, so no connection is dropped.
@@ -58,9 +58,9 @@ modwarden keeps the LLM out of the request path, so requests cost no LLM calls. 
 ```mermaid
 flowchart TB
     subgraph HotPath["Hot Path — Zero LLM Calls, Lock-Free Arc PipelineSnapshot"]
-        REQ["POST /hello (JSON name)"] --> G1["Guard Wasm Modules: log only, no net, no kv"]
+        REQ["POST /hello, PUT /profile"] --> G1["Guard Wasm Modules: log only, no net, no kv"]
         G1 -->|"Err or Trap"| R400["400 Bad Request"]
-        G1 -->|"Ok (sanitized)"| H["Handler Wasm Module: guests/hello — kv(hello), log"]
+        G1 -->|"Ok (sanitized)"| H["Handler Wasm Module: guests/hello, guests/profile — kv(hello), log"]
         H -->|"host calls"| CAP{"Capability in module.toml?"}
         CAP -->|"yes"| EXEC["Execute"]
         CAP -->|"no"| DENY["Denied"]
@@ -71,7 +71,7 @@ flowchart TB
     subgraph ControlPlane["Async Monitor and Postmortem Control Plane"]
         EV --> MON["Deterministic Monitor: rules + 5-run baseline"]
         MON -->|"rogue guard / denied-call"| QUAR["Quarantine Module"]
-        MON -->|"handler exploit / sensitive-kv"| PM["Postmortem Agent (LLM) — coalesced by (rule, gen)"]
+        MON -->|"handler exploit / sensitive-kv"| PM["Postmortem Agent (LLM) — coalesced by (rule, route, gen)"]
         PM --> BUILD["Validate and Build Guard: cargo build wasm32-wasip2"]
         BUILD --> S1["Static Admission + Guard Policy: imports subset of manifest, no net/kv"]
         S1 -->|"fail"| REJ["Rejected (stays on gen N)"]
@@ -83,6 +83,26 @@ flowchart TB
 ```
 
 The diagram shows the static admission and LLM review stages. The Wasmtime behavioral gate runs between them. See [Security and trust boundaries](#security-and-trust-boundaries) and [`docs/design.md`](docs/design.md).
+
+### Endpoints and admin API
+
+Each endpoint has its own handler and its own `[guards…] -> handler` pipeline. A handler declares its route in the `[route]` section of `module.toml`; `serve` takes one directory per endpoint, and the set of routes is fixed at startup. A patch applies to the attacked route only.
+
+| Endpoint | Handler | Specification |
+|---|---|---|
+| `POST /hello` | `guests/hello` | [`docs/hello-spec.md`](docs/hello-spec.md) |
+| `PUT /profile` | `guests/profile` | [`docs/profile-spec.md`](docs/profile-spec.md) |
+
+| Admin route | Behavior |
+|---|---|
+| `GET /health` | `{status, pipelines: [{route, pipeline_version, guards}]}` |
+| `GET /admin/pipeline` | `{pipelines: [{route, pipeline_version, handler, guards}]}` |
+| `POST /admin/pipeline/guards` | Body is `{module_dir, route}`, for example `"PUT /profile"` |
+| `PUT /admin/pipeline/handler` | Body is `{module_dir}`; the route comes from the new module's manifest |
+
+A route the host does not serve is refused with `404` and changes nothing.
+
+**KV namespace limit:** both handlers use the `hello` namespace, and a `kv` capability grants the whole namespace, not particular keys. The manifest cannot stop `profile` from writing `secret:*`; the monitor detects it and a guard blocks later attempts, but whatever was overwritten before the patch stays overwritten.
 
 ---
 
@@ -105,7 +125,7 @@ Measured against local **Ollama `qwen2.5-coder:7b`**.
 
 **Requirements:** Rust stable ≥ 1.82 and `rustup target add wasm32-wasip2`.
 
-### 1. Run the test suite (108 integration tests)
+### 1. Run the test suite (122 integration tests)
 
 ```bash
 cargo test --all
@@ -148,9 +168,9 @@ MODWARDEN_PROVIDER=ollama MODWARDEN_MODEL=qwen2.5-coder:7b bash demo/live-postmo
 | `build <dir>` | Build a guest crate to `wasm32-wasip2` and copy `module.wasm` |
 | `admit <dir>` | Run static inspection and LLM review, then record admission |
 | `run <dir>` | Execute an admitted module once |
-| `serve` | Start the live HTTP pipeline server (event-driven auto-postmortem on by default) |
+| `serve <dir>...` | Start the live HTTP server, one handler directory per endpoint (event-driven auto-postmortem on by default) |
 | `postmortem` | Diagnose an alert, build and admit a Wasm guard, and hot-attach it live |
-| `attach` | Hot-attach an already-admitted guard to a running server |
+| `attach <dir> --route` | Hot-attach an already-admitted guard to one route of a running server |
 | `alerts` | List recorded alerts |
 | `release` | Release a quarantined module (requires `--yes`) |
 
@@ -183,7 +203,7 @@ The postmortem synthesizer, the monitor explainer, and the admission reviewer al
 `rustc` compiles LLM-proposed Rust source before `admit()` runs, so `build_guard_crate` hardens the build:
 
 - validates `guard_name` (`^[a-z][a-z0-9-]{1,40}$`) before touching disk;
-- generates a fixed `Cargo.toml` (`wit-bindgen` only, no `build.rs`);
+- generates a fixed `Cargo.toml` (`wit-bindgen` and `serde_json` only, no `build.rs`);
 - strips LLM API-key environment variables;
 - rejects host-inclusion macros (`include_str!`, `include_bytes!`, `include!`, `env!`, `option_env!`, `#[path]`).
 
@@ -213,7 +233,7 @@ Guest components run with zero WASI filesystem, network, or env inheritance, bou
 |---|---|
 | `src/` | The host: `app/` (`ModuleHost` provider and decoupled service), `runtime/` (Wasmtime adapter), admission, monitor, postmortem, remediation, shield, HTTP server, LLM providers (`llm/`, `ollama.rs`) |
 | `wit/modwarden.wit` | The Wasm interface: one interface per capability (`net`, `kv`, `log`) and the `run(input) -> result<string, string>` export |
-| `guests/` | Wasm modules: `hello` (the intentionally vulnerable service), `_template`, and fixtures used by tests and demos (`exfil`, `fetcher`, `membomb`, `spin`, `undeclared`) |
+| `guests/` | Wasm modules: `hello` and `profile` (the intentionally vulnerable endpoints), `_template`, and fixtures used by tests and demos (`exfil`, `fetcher`, `membomb`, `spin`, `undeclared`) |
 | `tests/` | Unified integration tests, including the prompt-injection suite and the seeded contract fuzzer |
 | `demo/` | PowerShell and Bash scripts for the live and offline demos |
 | `docs/` | Design, monitor rules, spec, OpenAPI specs, and the recorded attack trace and evidence |
@@ -224,6 +244,7 @@ Guest components run with zero WASI filesystem, network, or env inheritance, bou
 - [`docs/live-attack-recovery-trace.md`](docs/live-attack-recovery-trace.md) — Exact exploit HTTP request, host event trace, exposure-window telemetry, and [`qwen2.5-coder:7b` evidence bundle](docs/evidence/ollama-qwen2.5-coder-7b/)
 - [`docs/monitor-rules.md`](docs/monitor-rules.md) — Deterministic monitor rules (`denied-call`, `traps`, `novel-target`, `sensitive-kv`, `memory-anomaly`, `taint-sink`, `disclosure`)
 - [`docs/hello-spec.md`](docs/hello-spec.md) — Formal invariants (`I1`–`I4`) for the vulnerable `guests/hello` service
+- [`docs/profile-spec.md`](docs/profile-spec.md) — Invariants (`P1`–`P4`) for the vulnerable `guests/profile` service
 - [`docs/build-and-test-performance.md`](docs/build-and-test-performance.md) — Build, linker, `ModulePre`, and `target/` footprint benchmarks (`43.3s → 6.5s` incremental builds)
 
 ## Inspiration and related work

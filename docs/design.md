@@ -14,9 +14,9 @@ A runtime and live HTTP host for dynamically loaded, LLM-assisted WebAssembly mo
 ```mermaid
 flowchart TB
     subgraph HotPath["Hot Path — Zero LLM Calls, Lock-Free Arc PipelineSnapshot"]
-        REQ["POST /hello (JSON name)"] --> G1["Guard Wasm Modules: log only, no net, no kv"]
+        REQ["POST /hello, PUT /profile"] --> G1["Guard Wasm Modules: log only, no net, no kv"]
         G1 -->|"Err or Trap"| R400["400 Bad Request"]
-        G1 -->|"Ok (sanitized)"| H["Handler Wasm Module: guests/hello — kv(hello), log"]
+        G1 -->|"Ok (sanitized)"| H["Handler Wasm Module: guests/hello, guests/profile — kv(hello), log"]
         H -->|"host calls"| CAP{"Capability in module.toml?"}
         CAP -->|"yes"| EXEC["Execute"]
         CAP -->|"no"| DENY["Denied"]
@@ -45,7 +45,9 @@ A Wasm component has zero ambient authority: every side effect (network, key-val
 ## Core Components
 
 1. **Hello World Spec (`docs/hello-spec.md`)**: Explicit contract for `POST /hello` (`name` matching `^[A-Za-z0-9_-]{1,32}$`, reading only `profile:<name>`, never reading `secret:*`, zero dropped requests during mitigation). `guests/hello` intentionally ships with a naive `{{kv:<key>}}` expansion flaw so it can be exploited in live traffic.
+   - **Profile Spec (`docs/profile-spec.md`)**: the second endpoint, `PUT /profile`, writes the display name that `/hello` reads. `guests/profile` uses a `name` containing `:` as a raw KV key.
 2. **Manifest (`module.toml`)**: Name, `role` (`"handler"` or `"guard"`, default `"handler"`), version, declared capabilities (`net.allow`, `kv.namespace`, `log`), and resource limits (`fuel`, `memory_mib`, `timeout_ms`). Anything undeclared is denied. Modules with `role = "guard"` are forbidden by static policy from declaring `net` or `kv`.
+   - A served handler declares `[route]` (`method`, `path`, `spec`, `canaries`); a guard may not.
 3. **WIT (`wit/modwarden.wit`)**: One interface per capability (`net`, `kv`, `log`) and a uniform export `run(input: string) -> result<string, string>`.
    - In a pipeline `[guard_1, ..., guard_k, handler]`, each guard receives `input` and either returns `Ok(next_input)` to pass downstream or `Err(reason)` to short-circuit with `400 Bad Request`. The final handler returns `Ok(greeting)` (`200 OK`) or `Err(err)`.
 4. **Runtime (`wasmtime` Component Model) and `ModuleHost` port (`src/app/providers.rs`)**:
@@ -57,7 +59,7 @@ A Wasm component has zero ambient authority: every side effect (network, key-val
    - **(b) LLM Reviewer (Ollama / cloud APIs)**: receives source and manifest inside strict data delimiters with a nonce (`<<<SOURCE_<nonce> ... <nonce>_SOURCE>>>`) and returns structured JSON (`Approve | Flag | Reject`). The reviewer can only restrict, never grant capabilities. Reviewer errors or malformed JSON fail closed to `Flag`.
    - Admission records bind the SHA-256 of both `module.wasm` and `module.toml`. Unadmitted or tampered binaries cannot run.
 7. **Live HTTP Server & Zero-Downtime Pipeline (`modwarden serve`)**:
-   - Serves `GET /health` and `POST /hello`, plus local admin endpoints (`GET /admin/pipeline`, `POST /admin/pipeline/guards` to prepend an admitted guard, and `PUT /admin/pipeline/handler` to hot-replace the primary handler, clearing the previous patch's guards) bound to localhost.
+   - Serves `GET /health` and one endpoint per handler (`POST /hello`, `PUT /profile`), each with its own pipeline, plus local admin endpoints (`GET /admin/pipeline`, `POST /admin/pipeline/guards` to prepend an admitted guard to a route, and `PUT /admin/pipeline/handler` to hot-replace the handler of the route the new module declares, clearing that route's guards) bound to localhost. The JSON body is re-serialized in canonical form before the first stage.
    - Holds the active compiled pipeline in a `RwLock<Arc<PipelineSnapshot>>` (cloned per request in nanoseconds, never held across Wasm execution).
    - When a guard is attached or the handler replaced, the server compiles and pre-links `ModulePre` outside the lock, builds a new `PipelineSnapshot` (`version + 1`), and atomically swaps the `Arc`. In-flight requests complete on version `N`; new requests immediately traverse version `N + 1` with **zero dropped connections**.
 8. **Monitor & Quarantine vs. Postmortem**:
@@ -72,14 +74,16 @@ A Wasm component has zero ambient authority: every side effect (network, key-val
      - Details for every rule: `docs/monitor-rules.md`.
    - When `sensitive-kv` fires on the primary `hello` handler, `modwarden` **does not kill `hello`** (which would cause downtime); instead it emits the alert and triggers the **Postmortem Agent**.
 9. **Postmortem Agent (`modwarden postmortem` & `RemediationController`)**:
-   - Reads the alert, offending event trace, `docs/hello-spec.md`, and `guests/hello/src/lib.rs`.
+   - Reads the alert, the offending event trace, and the spec, handler source and canaries of the attacked route; the guard is attached to that route only. Deduplication uses `(rule, route, pipeline_version)`.
    - Writes an incident postmortem report (`alerts/<id>-postmortem.md`) and synthesizes a new `role = "guard"` Wasm guest enforcing the violated spec invariant.
-   - **Compile-time trust boundary (`build_guard_crate`)**: Because `cargo build` runs on LLM-proposed Rust source *before* `admit()`, `build_guard_crate` first validates `guard_name` against `^[a-z][a-z0-9-]{1,40}$` before touching disk (preventing path traversal and `Cargo.toml` injection), emits a fixed `Cargo.toml` (`wit-bindgen` only, no `build.rs`), scrubs LLM API-key environment variables (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `GOOGLE_API_KEY`), and rejects compile-time host file/env macros (`include_str!`, `include_bytes!`, `include!`, `env!`, `option_env!`, `#[path]`). Lexical filtering is defense-in-depth rather than an OS sandbox, so production deployments split the runtime host (`Dockerfile` `slim`, no Rust toolchain) from an isolated synthesis/build worker (`Dockerfile` `full`).
+   - **Compile-time trust boundary (`build_guard_crate`)**: Because `cargo build` runs on LLM-proposed Rust source *before* `admit()`, `build_guard_crate` first validates `guard_name` against `^[a-z][a-z0-9-]{1,40}$` before touching disk (preventing path traversal and `Cargo.toml` injection), emits a fixed `Cargo.toml` (`wit-bindgen` and `serde_json` only, no `build.rs`), scrubs LLM API-key environment variables (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `GOOGLE_API_KEY`), and rejects compile-time host file/env macros (`include_str!`, `include_bytes!`, `include!`, `env!`, `option_env!`, `#[path]`). Lexical filtering is defense-in-depth rather than an OS sandbox, so production deployments split the runtime host (`Dockerfile` `slim`, no Rust toolchain) from an isolated synthesis/build worker (`Dockerfile` `full`).
    - **Prompt-injection shield (`src/shield.rs`)**: `trigger_input` and event targets are capped at `128` bytes, control-escaped, and automatically redacted to a structural summary (`[REDACTED_SUSPECTED_INJECTION len=… non_alnum=…]`) if multiline headers, delimiter escapes (`>>>`, `<<<`), or instruction-override markers appear. Both synthesizer and reviewer wrap untrusted data in per-call random UUID nonce tags (`<<<UNTRUSTED_TRACE_<nonce> ... <nonce>_UNTRUSTED_TRACE>>>`, `<<<SOURCE_<nonce> ... <nonce>_SOURCE>>>`) followed by a post-data sandwich reminder.
    - **Deterministic Wasmtime Behavioral Gate (`admit_verified_guard`)**: After static `wasmparser` guard checks prove the compiled guard has zero `net`/`kv` imports, `modwarden` executes the guard in Wasmtime *before* LLM admission or pipeline swap: (1) **Counterexample check** — must return clean `Err(...)` (never `Ok` or a Wasm trap) on `alert.trigger_input` (defeats prompt-injected *No-Op* bypasses); (2) **Canary & purity check** — must return `Ok(canary)` unchanged on valid identifier canaries (defeats *DoS* over-blocking and silent input mutation).
    - Compiles the guard to `wasm32-wasip2`, verifies it statically and behaviorally, submits it through `modwarden` admission, and hot-attaches it to the running server.
 
 ## Key Design Decisions
+
+- **KV namespace limit**: a `kv` capability grants a whole namespace. `hello` and `profile` share `hello`, so `profile` can write `secret:*`; the monitor detects it and a guard blocks later attempts, but the overwritten secret stays overwritten.
 
 - **Fail closed**: No admission record means no execution. Reviewer failures yield `Flag`, never `Approve`. Guard modules can never request `net` or `kv`, even if the postmortem LLM is prompt-injected by attacker input in the logs.
 - **Zero LLM on the hot path**: Requests execute only compiled, pre-linked Wasm components (`ModulePre`). The LLM runs asynchronously during admission and postmortem only.

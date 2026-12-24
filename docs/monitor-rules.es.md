@@ -14,7 +14,7 @@ El nombre de una regla describe qué vigila; **no** es una jerarquía: `sensitiv
 | `action_required` | `none`, `quarantine`, `postmortem_remediation` | Qué hace `modwarden` al respecto |
 
 - **quarantine**: el `wasm_sha256` del módulo queda marcado en cuarentena; si es un *guard*, se omite automáticamente en el pipeline activo.
-- **postmortem_remediation**: el *handler* permanece en línea (sin caída). `RemediationController` solicita a la LLM sintetizar un *guard*, lo somete a admisión completa y lo antepone atómicamente. Las alertas concurrentes se agrupan por `(rule, pipeline_version)`, de modo que una ráfaga de exploits dispara como máximo una síntesis por generación del pipeline.
+- **postmortem_remediation**: el *handler* permanece en línea (sin caída). `RemediationController` solicita a la LLM sintetizar un *guard*, lo somete a admisión completa y lo antepone atómicamente. Las alertas concurrentes se agrupan por `(rule, route, pipeline_version)`, de modo que una ráfaga de exploits dispara como máximo una síntesis por generación del pipeline.
 
 ## Resumen de reglas
 
@@ -59,6 +59,7 @@ Varias reglas comparan una ejecución contra el comportamiento habitual del mód
 - **Por qué importa:** estos prefijos están protegidos por convención; que un *handler* los lea a raíz de una petición externa casi siempre implica fuga de secretos.
 - **Acción:** en un **handler**, postmortem (el servicio sigue arriba mientras se sintetiza un *guard*); en un **guard**, cuarentena inmediata (un *guard* jamás debe tocar KV).
 - **Ejemplo:** `POST /hello {"name":"{{kv:secret:api_token}}"}` hace que `hello` lea `secret:api_token` y devuelva su valor.
+- **Escrituras:** `PUT /profile {"name":"secret:api_token","display_name":"stolen"}` sobrescribe un secreto y dispara la misma regla. La alerta nombra la ruta y solo `PUT /profile` recibe el *guard*. La capacidad `kv` concede el espacio de nombres completo, así que la regla detecta la escritura pero no la deshace.
 
 ## Reglas de recursos, contaminación (*taint*) y divulgación
 
@@ -97,7 +98,7 @@ Resultado: una única síntesis y cuatro evidencias correlacionadas en `alerts.j
 
 ## Dónde inspeccionar
 
-- `<state>/alerts.jsonl`: una `Alert` JSON por línea (`id`, `ts`, `run_id`, `module`, `wasm_sha256`, `severity`, `rule`, `detail`, `trigger_input`, `action_required`).
+- `<state>/alerts.jsonl`: una `Alert` JSON por línea (`id`, `ts`, `run_id`, `module`, `route`, `wasm_sha256`, `severity`, `rule`, `detail`, `trigger_input`, `action_required`).
 - `<state>/events.jsonl`: eventos crudos de capacidades, *traps* y `Finished`.
 - `<state>/baseline/<sha>.json`: perfil aprendido durante la ventana inicial del módulo.
 - `modwarden run <dir> <input>` registra alertas y, salvo `--no-triage`, escribe una explicación generada por LLM en `<state>/alerts/<id>.md` sin efecto alguno sobre el cumplimiento.

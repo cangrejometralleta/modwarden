@@ -2,6 +2,8 @@
 
 [English](live-attack-recovery-trace.md)
 
+> Captura histórica: es anterior a los pipelines por endpoint, por lo que `/health` y las alertas muestran un solo pipeline y ninguna `route`.
+
 Este documento registra un exploit real de extremo a extremo contra `guests/hello` y la recuperación autónoma ejecutada por `modwarden` utilizando una LLM local real (**Ollama `qwen2.5-coder:7b`**, `Q4_K_M`, digest `dae161e27b0e90dd1856c8bb3209201fd6736d8eb66298e75ed87571486f4364`) **tanto** para la síntesis postmortem del *guard* (`--synthesizer ollama`) como para la revisión de admisión (`--reviewer ollama`).
 
 Todos los artefactos exactos de esta corrida se conservan en [`docs/evidence/ollama-qwen2.5-coder-7b/`](evidence/ollama-qwen2.5-coder-7b/):

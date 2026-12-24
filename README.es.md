@@ -50,7 +50,7 @@ modwarden mantiene a la LLM fuera de la ruta de peticiones, por lo que atender t
 
 1. **Servir.** Las peticiones atraviesan un pipeline `[guard_1 … guard_k, handler]` de módulos Wasm. Un *guard* devuelve `Ok(input)` para dejar pasar la petición o `Err(reason)` para responder `400 Bad Request`.
 2. **Observar.** Cada llamada al host es permitida o denegada según el manifiesto y registrada en `events.jsonl`.
-3. **Detectar.** El monitor determinista ([`docs/monitor-rules.es.md`](docs/monitor-rules.es.md)) pone en cuarentena a *guards* maliciosos. Ante un exploit en el *handler* como `sensitive-kv`, emite una alerta manteniendo el *handler* en línea. Las alertas de la misma regla se agrupan en una única llamada a la LLM por generación.
+3. **Detectar.** El monitor determinista ([`docs/monitor-rules.es.md`](docs/monitor-rules.es.md)) pone en cuarentena a *guards* maliciosos. Ante un exploit en el *handler* como `sensitive-kv`, emite una alerta manteniendo el *handler* en línea. Las alertas de la misma regla y ruta se agrupan en una única llamada a la LLM por generación.
 4. **Sintetizar.** El agente postmortem recibe la alerta, la traza, la especificación y el código fuente del *handler*. Devuelve un informe y el código de un *guard* sin capacidades privilegiadas (`role = "guard"`, sin `net`, sin `kv`).
 5. **Verificar.** El *guard* se compila y debe superar la admisión estática, la compuerta conductual en Wasmtime y el revisor LLM.
 6. **Intercambio en caliente (*hot-swap*).** El pipeline se reconstruye como versión `N+1` (ya sea anteponiendo un *guard* o reemplazando el *handler* admitido vía `PUT /admin/pipeline/handler`) y el puntero `Arc` se intercambia atómicamente. Las peticiones en vuelo terminan en la versión `N` y las nuevas usan `N+1`, sin cortar ninguna conexión.
@@ -58,9 +58,9 @@ modwarden mantiene a la LLM fuera de la ruta de peticiones, por lo que atender t
 ```mermaid
 flowchart TB
     subgraph HotPath["Ruta Critica — Cero Llamadas LLM, Arc PipelineSnapshot Sin Bloqueos"]
-        REQ["POST /hello (JSON name)"] --> G1["Modulos Guard Wasm: solo log, sin net, sin kv"]
+        REQ["POST /hello, PUT /profile"] --> G1["Modulos Guard Wasm: solo log, sin net, sin kv"]
         G1 -->|"Err o Trap"| R400["400 Bad Request"]
-        G1 -->|"Ok (saneado)"| H["Modulo Handler Wasm: guests/hello — kv(hello), log"]
+        G1 -->|"Ok (saneado)"| H["Modulo Handler Wasm: guests/hello, guests/profile — kv(hello), log"]
         H -->|"llamadas al host"| CAP{"Capacidad en module.toml?"}
         CAP -->|"si"| EXEC["Ejecutar"]
         CAP -->|"no"| DENY["Denegado"]
@@ -71,7 +71,7 @@ flowchart TB
     subgraph ControlPlane["Plano de Control Asincrono: Monitor y Postmortem"]
         EV --> MON["Monitor Determinista: reglas + linea base de 5 corridas"]
         MON -->|"guard malicioso / denied-call"| QUAR["Cuarentena del Modulo"]
-        MON -->|"exploit en handler / sensitive-kv"| PM["Agente Postmortem (LLM) — agrupado por (regla, gen)"]
+        MON -->|"exploit en handler / sensitive-kv"| PM["Agente Postmortem (LLM) — agrupado por (regla, ruta, gen)"]
         PM --> BUILD["Validar y Compilar Guard: cargo build wasm32-wasip2"]
         BUILD --> S1["Admision Estatica + Politica Guard: imports subconjunto del manifiesto, sin net/kv"]
         S1 -->|"falla"| REJ["Rechazado (permanece en gen N)"]
@@ -83,6 +83,26 @@ flowchart TB
 ```
 
 El diagrama resume la admisión estática y la revisión por LLM. Entre ambas se ejecuta la compuerta conductual en Wasmtime. Consulta [Seguridad y fronteras de confianza](#seguridad-y-fronteras-de-confianza) y [`docs/design.es.md`](docs/design.es.md).
+
+### Endpoints y API de administración
+
+Cada endpoint tiene su propio *handler* y su propio pipeline `[guards…] -> handler`. El *handler* declara su ruta en la sección `[route]` de `module.toml`; `serve` recibe un directorio por endpoint y el conjunto de rutas queda fijo al arrancar. Un parche se aplica solo a la ruta atacada.
+
+| Endpoint | *Handler* | Especificación |
+|---|---|---|
+| `POST /hello` | `guests/hello` | [`docs/hello-spec.es.md`](docs/hello-spec.es.md) |
+| `PUT /profile` | `guests/profile` | [`docs/profile-spec.es.md`](docs/profile-spec.es.md) |
+
+| Ruta de administración | Comportamiento |
+|---|---|
+| `GET /health` | `{status, pipelines: [{route, pipeline_version, guards}]}` |
+| `GET /admin/pipeline` | `{pipelines: [{route, pipeline_version, handler, guards}]}` |
+| `POST /admin/pipeline/guards` | El cuerpo es `{module_dir, route}`, por ejemplo `"PUT /profile"` |
+| `PUT /admin/pipeline/handler` | El cuerpo es `{module_dir}`; la ruta sale del manifiesto del nuevo módulo |
+
+Una ruta que el host no sirve se rechaza con `404` y no cambia nada.
+
+**Límite del espacio de nombres KV:** ambos *handlers* usan el espacio `hello`, y una capacidad `kv` concede el espacio completo, no claves concretas. El manifiesto no puede impedir que `profile` escriba `secret:*`; el monitor lo detecta y un *guard* bloquea los intentos siguientes, pero lo sobrescrito antes del parche queda sobrescrito.
 
 ---
 
@@ -105,7 +125,7 @@ Medido contra **Ollama `qwen2.5-coder:7b`** ejecutándose localmente.
 
 **Requisitos:** Rust estable ≥ 1.82 y `rustup target add wasm32-wasip2`.
 
-### 1. Ejecutar la suite de pruebas (108 pruebas de integración)
+### 1. Ejecutar la suite de pruebas (122 pruebas de integración)
 
 ```bash
 cargo test --all
@@ -148,9 +168,9 @@ MODWARDEN_PROVIDER=ollama MODWARDEN_MODEL=qwen2.5-coder:7b bash demo/live-postmo
 | `build <dir>` | Compila un crate invitado a `wasm32-wasip2` y copia `module.wasm` |
 | `admit <dir>` | Ejecuta la inspección estática y la revisión LLM, y registra la admisión |
 | `run <dir>` | Ejecuta una vez un módulo admitido |
-| `serve` | Inicia el servidor HTTP en vivo (autorremediación postmortem activada por defecto) |
+| `serve <dir>...` | Inicia el servidor HTTP en vivo, un directorio de *handler* por endpoint (autorremediación postmortem activada por defecto) |
 | `postmortem` | Diagnostica una alerta, compila y admite un *guard* Wasm y lo adjunta en caliente |
-| `attach` | Adjunta en caliente un *guard* ya admitido a un servidor en ejecución |
+| `attach <dir> --route` | Adjunta en caliente un *guard* ya admitido a una ruta de un servidor en ejecución |
 | `alerts` | Lista las alertas registradas |
 | `release` | Libera un módulo en cuarentena (requiere `--yes`) |
 
@@ -183,7 +203,7 @@ Lo utilizan el sintetizador postmortem, el explicador del monitor y el revisor d
 Como `rustc` compila código Rust propuesto por la LLM antes de ejecutar `admit()`, `build_guard_crate` endurece la compilación:
 
 - valida `guard_name` (`^[a-z][a-z0-9-]{1,40}$`) antes de tocar el disco;
-- genera un `Cargo.toml` fijo (únicamente `wit-bindgen`, sin `build.rs`);
+- genera un `Cargo.toml` fijo (únicamente `wit-bindgen` y `serde_json`, sin `build.rs`);
 - limpia las variables de entorno con claves de API de LLMs;
 - rechaza macros de inclusión del host (`include_str!`, `include_bytes!`, `include!`, `env!`, `option_env!`, `#[path]`).
 
@@ -213,7 +233,7 @@ Los componentes invitados corren sin herencia WASI de sistema de archivos, red n
 |---|---|
 | `src/` | El host: `app/` (`ModuleHost` provider y servicio desacoplado), `runtime/` (adaptador Wasmtime), admisión, monitor, postmortem, remediación, escudo, servidor HTTP y proveedores LLM (`llm/`, `ollama.rs`) |
 | `wit/modwarden.wit` | Interfaz Wasm: una interfaz por capacidad (`net`, `kv`, `log`) y la función exportada `run(input) -> result<string, string>` |
-| `guests/` | Módulos Wasm: `hello` (servicio intencionalmente vulnerable), `_template`, y módulos de prueba y demo (`exfil`, `fetcher`, `membomb`, `spin`, `undeclared`) |
+| `guests/` | Módulos Wasm: `hello` y `profile` (endpoints intencionalmente vulnerables), `_template`, y módulos de prueba y demo (`exfil`, `fetcher`, `membomb`, `spin`, `undeclared`) |
 | `tests/` | Pruebas de integración unificadas, incluyendo la suite contra *prompt injection* y el *fuzzer* determinista de contratos |
 | `demo/` | Scripts en PowerShell y Bash para las demos en vivo y sin conexión |
 | `docs/` | Diseño, reglas del monitor, especificación del servicio, contratos OpenAPI y evidencia registrada del ataque y recuperación |
@@ -224,6 +244,7 @@ Los componentes invitados corren sin herencia WASI de sistema de archivos, red n
 - [`docs/live-attack-recovery-trace.es.md`](docs/live-attack-recovery-trace.es.md) — Petición HTTP exacta del exploit, traza de eventos del host, telemetría de ventana de exposición y [paquete de evidencia con `qwen2.5-coder:7b`](docs/evidence/ollama-qwen2.5-coder-7b/) ([English](docs/live-attack-recovery-trace.md))
 - [`docs/monitor-rules.es.md`](docs/monitor-rules.es.md) — Reglas deterministas del monitor (`denied-call`, `traps`, `novel-target`, `sensitive-kv`, `memory-anomaly`, `taint-sink`, `disclosure`) ([English](docs/monitor-rules.md))
 - [`docs/hello-spec.es.md`](docs/hello-spec.es.md) — Invariantes formales (`I1`–`I4`) para el servicio vulnerable `guests/hello` ([English](docs/hello-spec.md))
+- [`docs/profile-spec.es.md`](docs/profile-spec.es.md) — Invariantes (`P1`–`P4`) para el servicio vulnerable `guests/profile` ([English](docs/profile-spec.md))
 - [`docs/build-and-test-performance.es.md`](docs/build-and-test-performance.es.md) — Benchmarks de compilación, *linker*, `ModulePre` y uso de disco en `target/` (`43.3s → 6.5s` en compilación incremental) ([English](docs/build-and-test-performance.md))
 
 ## Inspiración y trabajos relacionados

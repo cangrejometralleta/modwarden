@@ -14,8 +14,9 @@ Devuelve el estado de vida del servicio y la generación activa del pipeline.
   ```json
   {
     "status": "ok",
-    "pipeline_version": 1,
-    "guards": []
+    "pipelines": [
+      { "route": "POST /hello", "pipeline_version": 1, "guards": [] }
+    ]
   }
   ```
 

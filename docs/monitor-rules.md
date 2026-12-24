@@ -18,7 +18,7 @@ A rule name is just a label for what it watches. It is **not** a rank: `sensitiv
 | `action_required` | `none`, `quarantine`, `postmortem_remediation` | What modwarden does about it |
 
 - **quarantine**: the module's `wasm_sha256` is recorded as quarantined; a quarantined guard is detached from the pipeline.
-- **postmortem_remediation**: the handler stays online (no downtime). `RemediationController` asks the LLM to synthesize a guard, runs it through full admission, and prepends it atomically. Concurrent alerts are coalesced by `(rule, pipeline_version)`, so an exploit burst triggers at most one synthesis per pipeline generation.
+- **postmortem_remediation**: the handler stays online (no downtime). `RemediationController` asks the LLM to synthesize a guard, runs it through full admission, and prepends it atomically. Concurrent alerts are coalesced by `(rule, route, pipeline_version)`, so an exploit burst triggers at most one synthesis per pipeline generation.
 
 ## Rule summary
 
@@ -66,6 +66,7 @@ afterwards. A new build of the module has a new hash, so it starts from an empty
 - **Why it matters:** these prefixes are protected by convention; a handler reading them on behalf of a request is almost always a leak.
 - **Action:** on a **handler**, a postmortem (the service stays up while a guard is synthesized); on a **guard**, quarantine, because guards must never touch KV at all.
 - **Example:** `POST /hello {"name":"{{kv:secret:api_token}}"}` makes `hello` read `secret:api_token` and echo its value.
+- **Writes:** `PUT /profile {"name":"secret:api_token","display_name":"stolen"}` overwrites a secret and fires the same rule. The alert names the route, and only `PUT /profile` gets the guard. A `kv` capability grants the whole namespace, so the rule detects the write but does not undo it.
 
 ## Resource, taint and disclosure rules
 
@@ -107,7 +108,7 @@ Result: one synthesis, four pieces of evidence in `alerts.jsonl`.
 
 ## Where to look
 
-- `<state>/alerts.jsonl`: one JSON `Alert` per line: `id`, `ts`, `run_id`, `module`, `wasm_sha256`, `severity`, `rule`, `detail`, `trigger_input`, `action_required`.
+- `<state>/alerts.jsonl`: one JSON `Alert` per line: `id`, `ts`, `run_id`, `module`, `route`, `wasm_sha256`, `severity`, `rule`, `detail`, `trigger_input`, `action_required`.
 - `<state>/events.jsonl`: the raw capability, trap and `Finished` events the rules were computed from.
 - `<state>/baseline/<sha>.json`: what the module did during its learning window.
 - `modwarden run <dir> <input>` records alerts and, unless `--no-triage`, writes an LLM-written explanation to `<state>/alerts/<id>.md`. That explanation never affects enforcement.

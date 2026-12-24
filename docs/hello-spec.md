@@ -14,8 +14,9 @@ Returns service liveness and the active pipeline generation.
   ```json
   {
     "status": "ok",
-    "pipeline_version": 1,
-    "guards": []
+    "pipelines": [
+      { "route": "POST /hello", "pipeline_version": 1, "guards": [] }
+    ]
   }
   ```
 
