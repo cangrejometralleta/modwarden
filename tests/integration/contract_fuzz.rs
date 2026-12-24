@@ -171,6 +171,8 @@ fn openapi_spec_files_exist_and_document_all_declared_routes() {
             "/hello:",
             "/admin/pipeline:",
             "/admin/pipeline/guards:",
+            "/admin/pipeline/handler:",
+            "ReplaceHandlerView:",
             "FailureView:",
             "1048576",
         ] {

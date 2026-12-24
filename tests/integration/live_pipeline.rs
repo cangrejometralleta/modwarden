@@ -359,3 +359,163 @@ async fn unknown_fields_are_rejected_and_responses_include_nosniff_header() {
     assert_eq!(admin_status, 400);
     assert!(admin_body.contains("unknown field"));
 }
+
+#[tokio::test]
+async fn zero_downtime_hot_replaces_handler_and_clears_patch_guards() {
+    let state_dir = TempDir::new().unwrap();
+    let mod_tmp = TempDir::new().unwrap();
+    seed_demo_hello_kv(state_dir.path()).unwrap();
+
+    let hello_v1 = stage_built_guest("hello", "hello", &mod_tmp, "hello_v1");
+    let guard_dir = stage_built_guest("_template", "guard-template", &mod_tmp, "guard");
+    let unadmitted_handler =
+        stage_built_guest("fetcher", "fetcher", &mod_tmp, "unadmitted_fetcher");
+
+    let hello_v2 = stage_built_guest("hello", "hello", &mod_tmp, "hello_v2");
+    let mut v2_wasm = std::fs::read(hello_v2.join("module.wasm")).unwrap();
+    v2_wasm.extend_from_slice(&[0x00, 0x03, 0x02, b'v', b'2']);
+    std::fs::write(hello_v2.join("module.wasm"), v2_wasm).unwrap();
+    let v2_manifest = std::fs::read_to_string(hello_v2.join("module.toml"))
+        .unwrap()
+        .replace("version = \"0.1.0\"", "version = \"0.2.0\"");
+    std::fs::write(hello_v2.join("module.toml"), v2_manifest).unwrap();
+
+    let store = AdmissionStore::open(state_dir.path()).unwrap();
+    admit(&hello_v1, &FakeReviewer(Verdict::Approve), &store, false).unwrap();
+    admit(&guard_dir, &FakeReviewer(Verdict::Approve), &store, false).unwrap();
+    admit(&hello_v2, &FakeReviewer(Verdict::Approve), &store, false).unwrap();
+
+    let (base_url, _) = start_test_server(&state_dir, &hello_v1).await;
+
+    // 1. Unadmitted handler -> 403, admitted guard -> 400
+    let unadm_err = tokio::task::spawn_blocking({
+        let url = format!("{base_url}/admin/pipeline/handler");
+        let body = serde_json::json!({ "module_dir": unadmitted_handler }).to_string();
+        move || {
+            ureq::put(&url)
+                .set("Content-Type", "application/json")
+                .send_string(&body)
+                .unwrap_err()
+        }
+    })
+    .await
+    .unwrap();
+    assert!(matches!(unadm_err, ureq::Error::Status(403, _)));
+
+    let role_err = tokio::task::spawn_blocking({
+        let url = format!("{base_url}/admin/pipeline/handler");
+        let body = serde_json::json!({ "module_dir": guard_dir }).to_string();
+        move || {
+            ureq::put(&url)
+                .set("Content-Type", "application/json")
+                .send_string(&body)
+                .unwrap_err()
+        }
+    })
+    .await
+    .unwrap();
+    assert!(matches!(role_err, ureq::Error::Status(400, _)));
+
+    // 2. Attach patch guard on v1 (pipeline_version = 2)
+    let attach_resp: serde_json::Value = tokio::task::spawn_blocking({
+        let url = format!("{base_url}/admin/pipeline/guards");
+        let body = serde_json::json!({ "module_dir": guard_dir }).to_string();
+        move || {
+            ureq::post(&url)
+                .set("Content-Type", "application/json")
+                .send_string(&body)
+                .unwrap()
+                .into_string()
+                .map(|s| serde_json::from_str(&s).unwrap())
+                .unwrap()
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(attach_resp["pipeline_version"], 2);
+
+    // 3. Concurrent HTTP traffic while PUT /admin/pipeline/handler swaps v1 -> v2
+    let stop = Arc::new(AtomicBool::new(false));
+    let _stop_guard = StopOnDrop(stop.clone());
+    let ok_count = Arc::new(AtomicUsize::new(0));
+    let err_count = Arc::new(AtomicUsize::new(0));
+
+    let mut workers = Vec::new();
+    for _ in 0..4 {
+        let stop_c = stop.clone();
+        let ok_c = ok_count.clone();
+        let err_c = err_count.clone();
+        let url = format!("{base_url}/hello");
+        workers.push(tokio::task::spawn_blocking(move || {
+            let agent = ureq::Agent::new();
+            while !stop_c.load(Ordering::Relaxed) {
+                match agent
+                    .post(&url)
+                    .set("Content-Type", "application/json")
+                    .send_string(r#"{"name":"joaco"}"#)
+                {
+                    Ok(r) if r.status() == 200 => {
+                        ok_c.fetch_add(1, Ordering::Relaxed);
+                    }
+                    _ => {
+                        err_c.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+        }));
+    }
+
+    while ok_count.load(Ordering::Relaxed) < 10 {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+
+    let replace_resp: serde_json::Value = tokio::task::spawn_blocking({
+        let url = format!("{base_url}/admin/pipeline/handler");
+        let body = serde_json::json!({ "module_dir": hello_v2 }).to_string();
+        move || {
+            ureq::put(&url)
+                .set("Content-Type", "application/json")
+                .send_string(&body)
+                .unwrap()
+                .into_string()
+                .map(|s| serde_json::from_str(&s).unwrap())
+                .unwrap()
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(replace_resp["pipeline_version"], 3);
+    assert_eq!(replace_resp["replaced"], "hello");
+
+    let before_stop = ok_count.load(Ordering::Relaxed);
+    while ok_count.load(Ordering::Relaxed) < before_stop + 10 {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    stop.store(true, Ordering::Relaxed);
+    for w in workers {
+        w.await.unwrap();
+    }
+
+    assert_eq!(
+        err_count.load(Ordering::Relaxed),
+        0,
+        "zero dropped requests during live handler replacement"
+    );
+
+    let state_resp: serde_json::Value = tokio::task::spawn_blocking({
+        let url = format!("{base_url}/admin/pipeline");
+        move || {
+            ureq::get(&url)
+                .call()
+                .unwrap()
+                .into_string()
+                .map(|s| serde_json::from_str(&s).unwrap())
+                .unwrap()
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(state_resp["pipeline_version"], 3);
+    assert_eq!(state_resp["handler"]["version"], "0.2.0");
+    assert_eq!(state_resp["guards"].as_array().unwrap().len(), 0);
+}

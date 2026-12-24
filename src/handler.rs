@@ -6,7 +6,7 @@ use crate::faults::{report_missing_record, Fault};
 use crate::transport::{Libretto, Request, Route};
 use crate::wire::{
     AttachGuardBody, AttachGuardView, HealthView, HelloBody, HelloView, PipelineGuardView,
-    PipelineHandlerView, PipelineView,
+    PipelineHandlerView, PipelineView, ReplaceHandlerBody, ReplaceHandlerView,
 };
 use std::path::Path;
 use std::sync::Arc;
@@ -29,6 +29,7 @@ impl PipelineDoor {
         let h3 = self.clone();
         let h4 = self.clone();
         let h5 = self.clone();
+        let h6 = self.clone();
 
         Libretto {
             routes: vec![
@@ -52,8 +53,13 @@ impl PipelineDoor {
                     pattern: "/admin/pipeline/guards",
                     handle: answer_with(STATUS_OK, move |req| h4.attach_pipeline_guard(req)),
                 },
+                Route {
+                    method: "PUT",
+                    pattern: "/admin/pipeline/handler",
+                    handle: answer_with(STATUS_OK, move |req| h5.replace_pipeline_handler(req)),
+                },
             ],
-            unknown: answer_with(STATUS_OK, move |req| h5.refuse_unknown_route(req)),
+            unknown: answer_with(STATUS_OK, move |req| h6.refuse_unknown_route(req)),
         }
     }
 
@@ -89,6 +95,18 @@ impl PipelineDoor {
         Ok(AttachGuardView {
             pipeline_version: version,
             attached,
+        })
+    }
+
+    /// Hot-replaces the active primary handler module without dropping in-flight traffic.
+    pub fn replace_pipeline_handler(&self, req: Request) -> Result<ReplaceHandlerView, Fault> {
+        let body: ReplaceHandlerBody = read_json_body(&req)?;
+        let (version, replaced) = self
+            .service
+            .replace_admitted_handler(Path::new(&body.module_dir))?;
+        Ok(ReplaceHandlerView {
+            pipeline_version: version,
+            replaced,
         })
     }
 

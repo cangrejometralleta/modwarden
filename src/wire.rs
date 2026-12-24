@@ -33,6 +33,18 @@ pub struct AttachGuardView {
     pub attached: String,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReplaceHandlerBody {
+    pub module_dir: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReplaceHandlerView {
+    pub pipeline_version: u64,
+    pub replaced: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PipelineHandlerView {
     pub name: String,
