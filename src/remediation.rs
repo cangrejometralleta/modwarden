@@ -145,7 +145,8 @@ fn apply_live_remediation(
     synthesizer: &dyn PostmortemSynthesizer,
     reviewer: &dyn Reviewer,
 ) -> anyhow::Result<()> {
-    let handler = pipeline.snapshot().handler.clone();
+    let snapshot = pipeline.snapshot();
+    let handler = snapshot.handler.clone();
     let route = handler
         .route
         .clone()
@@ -183,11 +184,16 @@ fn apply_live_remediation(
     match decision {
         AdmissionDecision::Admit { .. } => {
             let prepared = runtime.load_admitted(&guard_dir)?;
-            let next_ver = pipeline.prepend_guard(prepared)?;
-            eprintln!(
-                "auto-postmortem attached guard '{}' (pipeline_version={next_ver})",
-                artifact.guard_name
-            );
+            match pipeline.prepend_guard_for(prepared, snapshot.handler_since)? {
+                Some(next_ver) => eprintln!(
+                    "auto-postmortem attached guard '{}' (pipeline_version={next_ver})",
+                    artifact.guard_name
+                ),
+                None => eprintln!(
+                    "auto-postmortem dropped guard '{}': the handler was replaced meanwhile",
+                    artifact.guard_name
+                ),
+            }
         }
         AdmissionDecision::Reject { reasons } => {
             eprintln!(

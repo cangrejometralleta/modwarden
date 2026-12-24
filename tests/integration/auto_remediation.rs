@@ -328,3 +328,60 @@ async fn remediation_reads_the_source_of_the_replaced_handler() {
     assert_eq!(sources.len(), 1);
     assert!(sources[0].starts_with("// v2-source"));
 }
+
+/// Swaps the handler while its guard is being synthesized, as a slow LLM allows.
+struct ReplacingSynthesizer {
+    swap: std::sync::OnceLock<(String, PathBuf)>,
+}
+
+impl PostmortemSynthesizer for ReplacingSynthesizer {
+    fn synthesize(&self, ctx: &PostmortemContext) -> anyhow::Result<PostmortemArtifact> {
+        let (base_url, module_dir) = self.swap.get().expect("swap target");
+        ureq::put(&format!("{base_url}/admin/pipeline/handler"))
+            .set("Content-Type", "application/json")
+            .send_string(&serde_json::json!({ "module_dir": module_dir }).to_string())?;
+        SpecGuardPostmortem.synthesize(ctx)
+    }
+}
+
+#[tokio::test]
+async fn a_guard_for_a_replaced_handler_is_not_attached() {
+    let state_dir = TempDir::new().unwrap();
+    let mod_tmp = TempDir::new().unwrap();
+    let guards_tmp = TempDir::new().unwrap();
+    seed_demo_hello_kv(state_dir.path()).unwrap();
+
+    let hello_dir = stage_hello(&mod_tmp);
+    let store = AdmissionStore::open(state_dir.path()).unwrap();
+    admit(&hello_dir, &FakeReviewer(Verdict::Approve), &store, false).unwrap();
+
+    let synthesizer = Arc::new(ReplacingSynthesizer {
+        swap: std::sync::OnceLock::new(),
+    });
+    let (base_url, controller) =
+        start_auto_server(&state_dir, &guards_tmp, &hello_dir, synthesizer.clone()).await;
+    synthesizer
+        .swap
+        .set((base_url.clone(), hello_dir.clone()))
+        .unwrap();
+
+    tokio::task::spawn_blocking(move || {
+        ureq::post(&format!("{base_url}/hello"))
+            .set("Content-Type", "application/json")
+            .send_string(r#"{"name":"{{kv:secret:api_token}}"}"#)
+            .unwrap();
+        // Dropping the controller waits for the queued incident to finish.
+        drop(controller);
+        let health = ureq::get(&format!("{base_url}/health"))
+            .call()
+            .unwrap()
+            .into_string()
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&health).unwrap()["pipelines"],
+            serde_json::json!([{"route": "POST /hello", "pipeline_version": 2, "guards": []}])
+        );
+    })
+    .await
+    .unwrap();
+}

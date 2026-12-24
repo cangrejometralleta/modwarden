@@ -1,5 +1,7 @@
 use crate::app::providers::{LoadedModule, ModuleHost};
-use crate::faults::{refuse_invalid_input, report_missing_record, Fault};
+use crate::faults::{
+    refuse_invalid_input, report_missing_record, report_unexpected_fault, Fault,
+};
 use crate::manifest::{ModuleRole, RouteId};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -18,6 +20,8 @@ pub const HANDLERS_REQUIRED: &str = "at least one handler is required";
 #[derive(Debug, Clone)]
 pub struct PipelineSnapshot {
     pub version: u64,
+    /// The generation that installed `handler`; guards written for an older one do not apply.
+    pub handler_since: u64,
     pub guards: Vec<LoadedModule>,
     pub handler: LoadedModule,
 }
@@ -32,6 +36,7 @@ impl PipelineHandle {
     pub fn new(handler: impl Into<LoadedModule>) -> Self {
         let snap = PipelineSnapshot {
             version: INITIAL_PIPELINE_VERSION,
+            handler_since: INITIAL_PIPELINE_VERSION,
             guards: Vec::new(),
             handler: handler.into(),
         };
@@ -47,12 +52,33 @@ impl PipelineHandle {
 
     /// Atomically prepends a guard module in front of the active stage.
     pub fn prepend_guard(&self, guard: impl Into<LoadedModule>) -> Result<u64, Fault> {
-        let guard = guard.into();
+        self.prepend_checked(guard.into(), None)?
+            .ok_or_else(report_unexpected_fault)
+    }
+
+    /// Prepends a guard written for the handler installed at `handler_since`; `None` when that
+    /// handler has been replaced since.
+    pub fn prepend_guard_for(
+        &self,
+        guard: impl Into<LoadedModule>,
+        handler_since: u64,
+    ) -> Result<Option<u64>, Fault> {
+        self.prepend_checked(guard.into(), Some(handler_since))
+    }
+
+    fn prepend_checked(
+        &self,
+        guard: LoadedModule,
+        handler_since: Option<u64>,
+    ) -> Result<Option<u64>, Fault> {
         if guard.role != ModuleRole::Guard {
             return Err(refuse_invalid_input(GUARD_ROLE_REQUIRED));
         }
 
         let mut writer = self.inner.write().unwrap();
+        if handler_since.is_some_and(|since| since != writer.handler_since) {
+            return Ok(None);
+        }
         let next_version = writer.version + 1;
         let mut guards = Vec::with_capacity(writer.guards.len() + 1);
         guards.push(guard);
@@ -60,10 +86,11 @@ impl PipelineHandle {
 
         *writer = Arc::new(PipelineSnapshot {
             version: next_version,
+            handler_since: writer.handler_since,
             guards,
             handler: writer.handler.clone(),
         });
-        Ok(next_version)
+        Ok(Some(next_version))
     }
 
     /// Atomically swaps the primary handler and clears prior hot-patch guards.
@@ -78,6 +105,7 @@ impl PipelineHandle {
 
         *writer = Arc::new(PipelineSnapshot {
             version: next_version,
+            handler_since: next_version,
             guards: Vec::new(),
             handler,
         });

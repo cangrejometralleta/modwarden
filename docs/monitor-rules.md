@@ -79,7 +79,7 @@ afterwards. A new build of the module has a new hash, so it starts from an empty
 ### `taint-sink`
 - **Idea:** like PHP's taint extensions, check whether untrusted input reaches a sensitive sink. The host knows both the request input and every capability target.
 - **Trigger:** a capability target where part of the **request input** decides its structure:
-  - KV: the key prefix before the first `:` (at least 4 characters) appears in the input and is not a prefix the baseline has seen.
+  - KV: the key prefix before the first `:` (at least 4 characters) appears in the input followed by `:`, and is not a prefix the baseline has seen.
   - Net: the URL host (at least 4 characters) appears in the input and is not a baseline host, or the URL carries user-info taken from the input.
 - **Skipped:** keys already covered by `sensitive-kv`. Tainted targets are not learned into the baseline, so an attacker cannot teach the monitor in the first 5 runs.
 - **Why it matters:** works from the very first run (no baseline needed to see input-controlled structure) and covers key spaces and hosts that no hardcoded prefix list names.

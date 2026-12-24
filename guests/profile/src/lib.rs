@@ -24,7 +24,11 @@ impl Guest for Component {
         } else {
             format!("profile:{name}")
         };
-        kv::set(&key, &display_name)?;
+        // A failed write is the host's fault: trap, so the caller gets a 500 without its detail.
+        if let Err(reason) = kv::set(&key, &display_name) {
+            log::write(&format!("kv write failed: {reason}"));
+            panic!("kv write failed");
+        }
 
         Ok(json!({ "profile": name }).to_string())
     }

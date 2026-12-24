@@ -506,3 +506,12 @@ fn disclosure_reads_control_characters_inside_json_strings() {
     let echoed = observe(r#"{"name":"a\u0001b"}"#, r#"{"greeting":"a\u0001b"}"#);
     assert!(echoed.iter().all(|a| a.rule != "disclosure"), "{echoed:?}");
 }
+
+#[test]
+fn taint_sink_ignores_a_prefix_that_is_only_a_word_in_the_body() {
+    let dir = TempDir::new().unwrap();
+    let mon = monitor_for(&dir);
+    let body = r#"{"display_name":"My profile","name":"joaco"}"#;
+    let alerts = observe_kv(&mon, ModuleRole::Handler, "wordsha", body, "profile:joaco");
+    assert!(alerts.iter().all(|a| a.rule != "taint-sink"), "{alerts:?}");
+}

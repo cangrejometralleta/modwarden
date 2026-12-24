@@ -12,7 +12,7 @@ trigger: always_on
 - **WIT contract:** All guest modules target `wit/modwarden.wit` (`modwarden:host@0.1.0`, world `module`) and compile to `wasm32-wasip2`.
 - **Manifest (`module.toml`):** Every module declares `name`, `version`, `role` (`"handler"` or `"guard"`), `capabilities` (`net`, `kv`, `log`), and `limits` (`fuel`, `memory_mib`, `timeout_ms`).
 - **Guard policy:** Modules with `role = "guard"` are statically forbidden from declaring or importing `net` or `kv` (`log` only). Never relax this check.
-- **Postmortem synthesis (`src/postmortem.rs`, `src/remediation.rs`):** When `sensitive-kv` fires on a `handler`, `modwarden` keeps the handler online and emits a non-blocking `PostmortemRemediation` event from `Monitor`. `RemediationController` (`attach_auto_remediation`, enabled by default in `modwarden serve`) coalesces incidents by `(alert.rule, pipeline_version)` so concurrent exploit bursts trigger **at most one** `LlmPostmortem` synthesis per pipeline generation (never per request), compiles the guard to `wasm32-wasip2`, passes it through full admission, and atomically prepends it in-memory.
+- **Postmortem synthesis (`src/postmortem.rs`, `src/remediation.rs`):** When `sensitive-kv` fires on a `handler`, `modwarden` keeps the handler online and emits a non-blocking `PostmortemRemediation` event from `Monitor`. `RemediationController` (`attach_auto_remediation`, enabled by default in `modwarden serve`) coalesces incidents by `(alert.rule, route, pipeline_version)` so concurrent exploit bursts trigger **at most one** `LlmPostmortem` synthesis per route generation (never per request), compiles the guard to `wasm32-wasip2`, passes it through full admission, and atomically prepends it in-memory.
 - **LLM providers & secrets (`src/llm/`, `src/settings.rs`, `.env.example`):** Precedence runs strictly `CLI (--api-key / --reviewer / --synthesizer / --model / --api-url) > exported env (OPENAI_API_KEY / ANTHROPIC_API_KEY / GEMINI_API_KEY / GOOGLE_API_KEY / MODWARDEN_PROVIDER) > .env > default`. Never log or commit `.env` or raw API tokens (`Debug` masks tokens as `[REDACTED]`).
 
 ## 2. Admission, Live Loading & Zero Downtime
@@ -22,8 +22,8 @@ trigger: always_on
   - `modwarden admit <dir>` runs static `wasmparser` import inspection first; only if static checks pass does it invoke the reviewer (`ollama` or `fake-*`). Reviewer errors or invalid JSON fail closed to `Flag` (`NeedsHuman`), never `Approve`.
   - Admission records bind `wasm_sha256` and `manifest_sha256` in `<state>/admitted/`.
 - **Live pipeline (`src/server.rs`):**
-  - `modwarden serve <handler_dir>` executes `[guards...] -> handler` using an atomic `Arc<PipelineSnapshot>`.
-  - `POST /admin/pipeline/guards` loads and precompiles the admitted guard **before** swapping the `Arc` pointer, ensuring **zero dropped requests** for concurrent traffic.
+  - `modwarden serve <handler_dir>...` executes one `[guards...] -> handler` pipeline per route (declared in each `[route]`), each with an atomic `Arc<PipelineSnapshot>`.
+  - `POST /admin/pipeline/guards` (body `{module_dir, route}`) loads and precompiles the admitted guard **before** swapping the `Arc` pointer, ensuring **zero dropped requests** for concurrent traffic.
 - **Monitor (`src/monitor.rs`):**
   - `denied-call` (High) quarantines rogue modules immediately and detaches quarantined guards.
   - `sensitive-kv` (High) alerts without quarantining a `handler` so live remediation can proceed without downtime.

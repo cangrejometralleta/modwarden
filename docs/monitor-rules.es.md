@@ -72,7 +72,7 @@ Varias reglas comparan una ejecución contra el comportamiento habitual del mód
 ### `taint-sink`
 - **Idea:** verificar si datos no confiables de la petición definen la estructura de un destino sensible.
 - **Disparador:** un destino de capacidad donde parte de `trigger_input` decide su estructura:
-  - KV: el prefijo antes del primer `:` (mínimo 4 caracteres) aparece en la entrada y no fue visto en la línea base.
+  - KV: el prefijo antes del primer `:` (mínimo 4 caracteres) aparece en la entrada seguido de `:`, y no fue visto en la línea base.
   - Red: el host de la URL (mínimo 4 caracteres) aparece en la entrada y no pertenece a la línea base, o la URL contiene `userinfo` tomado de la entrada.
 - **Exclusiones:** claves ya cubiertas por `sensitive-kv`. Los destinos contaminados no se aprenden en la línea base, impidiendo envenenar las primeras 5 corridas.
 

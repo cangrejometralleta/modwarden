@@ -125,7 +125,7 @@ Medido contra **Ollama `qwen2.5-coder:7b`** ejecutándose localmente.
 
 **Requisitos:** Rust estable ≥ 1.82 y `rustup target add wasm32-wasip2`.
 
-### 1. Ejecutar la suite de pruebas (126 pruebas de integración)
+### 1. Ejecutar la suite de pruebas (130 pruebas de integración)
 
 ```bash
 cargo test --all

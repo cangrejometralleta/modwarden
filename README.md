@@ -125,7 +125,7 @@ Measured against local **Ollama `qwen2.5-coder:7b`**.
 
 **Requirements:** Rust stable ≥ 1.82 and `rustup target add wasm32-wasip2`.
 
-### 1. Run the test suite (126 integration tests)
+### 1. Run the test suite (130 integration tests)
 
 ```bash
 cargo test --all

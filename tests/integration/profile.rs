@@ -329,3 +329,18 @@ async fn disclosure_sees_through_json_escaping() {
         "{alerts:?}"
     );
 }
+
+/// A broken store is the host's fault: 500, and none of its detail reaches the caller.
+#[tokio::test]
+async fn a_store_failure_is_an_internal_error_without_host_detail() {
+    let server = start_server().await;
+    let url = server.base_url.clone();
+    let store = server.state_dir.path().join("kv").join("hello.json");
+    std::fs::write(store, "{not json").unwrap();
+    tokio::task::spawn_blocking(move || {
+        let answer = put_profile(&url, r#"{"name":"joaco","display_name":"Joaco"}"#);
+        assert_eq!(answer, (500, json!({ "error": "internal error" })));
+    })
+    .await
+    .unwrap();
+}

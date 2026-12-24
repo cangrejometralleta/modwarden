@@ -560,13 +560,18 @@ fn run_cli(cli: Cli) -> anyhow::Result<ExitCode> {
                 println!("no alerts");
             } else {
                 println!(
-                    "{:<36}  {:<6}  {:<16}  {:<12}  DETAIL",
-                    "ID", "SEV", "RULE", "MODULE"
+                    "{:<36}  {:<6}  {:<16}  {:<12}  {:<14}  DETAIL",
+                    "ID", "SEV", "RULE", "MODULE", "ROUTE"
                 );
                 for a in alerts {
                     println!(
-                        "{:<36}  {:<6?}  {:<16}  {:<12}  {}",
-                        a.id, a.severity, a.rule, a.module, a.detail
+                        "{:<36}  {:<6?}  {:<16}  {:<12}  {:<14}  {}",
+                        a.id,
+                        a.severity,
+                        a.rule,
+                        a.module,
+                        a.route.as_deref().unwrap_or("-"),
+                        a.detail
                     );
                 }
             }

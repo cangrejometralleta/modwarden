@@ -68,7 +68,7 @@ fn is_tainted_key(input: &str, key: &str, known: &BTreeSet<(Cap, String)>) -> bo
     });
     !is_sensitive_key(key)
         && prefix.chars().count() >= MIN_TAINT_TOKEN_CHARS
-        && input.contains(&prefix.to_lowercase())
+        && input.contains(&format!("{}:", prefix.to_lowercase()))
         && !seen
 }
 

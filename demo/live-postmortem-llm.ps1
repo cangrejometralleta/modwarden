@@ -156,7 +156,7 @@ try {
     $AlertLines = @(Get-Content "$StateDir\alerts.jsonl" -ErrorAction SilentlyContinue)
     Write-Host "==> 6. Zero-downtime & coalescing summary:"
     Write-Host "    valid_ok=$($LoadResult.Ok), valid_failed=$($LoadResult.Fail) (0% downtime)"
-    Write-Host "    alerts_recorded=$($AlertLines.Count), llm_syntheses_executed=$($Reports.Count) (coalesced by (rule, pipeline_version))"
+    Write-Host "    alerts_recorded=$($AlertLines.Count), llm_syntheses_executed=$($Reports.Count) (coalesced by (rule, route, pipeline_version))"
     if ($LoadResult.Fail -ne 0) { throw "Downtime detected: $($LoadResult.Fail) valid requests failed!" }
     if ($Reports.Count -ne 1) { throw "Expected exactly 1 coalesced LLM synthesis, got $($Reports.Count)" }
     Write-Host "==> Evidence bundle saved in: $OutDir"

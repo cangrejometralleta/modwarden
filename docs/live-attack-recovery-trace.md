@@ -256,7 +256,7 @@ A second live capture (`.\demo\live-postmortem-llm.ps1 -Provider ollama -Model q
 `modwarden` makes the availability vs. propagation trade-off explicit and deterministic:
 
 1. **During synthesis (`v1` exposure window):** Because `Monitor` keeps a primary `handler` online on `sensitive-kv` rather than quarantining it (avoiding self-inflicted DoS), the vulnerability continues to propagate until `v2` swaps in — while `(rule, pipeline_version)` coalescing prevents an attacker burst from triggering an LLM billing/CPU storm.
-2. **If a synthesized guard fails compilation or admission (e.g., prompt-injected guard requesting `net`):** Static `wasmparser` guard policy the behavioral gate, or the reviewer rejects the guard before `prepend_guard`. The server stays online at `v1` (`valid_failed = 0`, zero privilege escalation), and the unpatched handler flaw remains open until human remediation.
+2. **If a synthesized guard fails compilation or admission (e.g., prompt-injected guard requesting `net`):** Static `wasmparser` guard policy, the behavioral gate, or the reviewer rejects the guard before `prepend_guard`. The server stays online at `v1` (`valid_failed = 0`, zero privilege escalation), and the unpatched handler flaw remains open until human remediation.
 
 ---
 

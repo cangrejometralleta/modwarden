@@ -174,3 +174,34 @@ fn serve_refuses_a_handler_whose_spec_is_missing() {
     let stderr = String::from_utf8_lossy(&output.get_output().stderr).to_string();
     assert!(stderr.contains("docs/no-such-spec.md"), "{stderr}");
 }
+
+#[test]
+fn alerts_table_shows_the_route() {
+    let state = TempDir::new().unwrap();
+    let alert = |route: Option<&str>| {
+        serde_json::json!({
+            "id": uuid::Uuid::new_v4(), "ts": chrono::Utc::now(), "run_id": uuid::Uuid::new_v4(),
+            "module": "profile", "wasm_sha256": "sha", "severity": "high",
+            "rule": "sensitive-kv", "detail": "d", "trigger_input": null,
+            "action_required": "none", "route": route,
+        })
+        .to_string()
+    };
+    std::fs::write(
+        state.path().join("alerts.jsonl"),
+        format!("{}\n{}\n", alert(Some("PUT /profile")), alert(None)),
+    )
+    .unwrap();
+
+    let output = Command::cargo_bin("modwarden")
+        .unwrap()
+        .args(["--state", state.path().to_str().unwrap(), "alerts"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let table = String::from_utf8(output).unwrap();
+    assert!(table.contains("ROUTE"), "{table}");
+    assert!(table.contains("PUT /profile"), "{table}");
+}
