@@ -1,4 +1,4 @@
-use modwarden::manifest::{Limits, Manifest, ManifestError, ModuleRole};
+use modwarden::manifest::{Limits, Manifest, ManifestError, ModuleRole, RouteId};
 
 #[test]
 fn parses_minimal_manifest_with_defaults() {
@@ -118,4 +118,41 @@ net = { allow = ["API.example.com"] }
     assert!(m.net_allows("api.example.com", Some(443)));
     assert!(m.net_allows("API.EXAMPLE.COM", Some(80)));
     assert!(!m.net_allows("evil.api.example.com", Some(443)));
+}
+
+const PROFILE: &str = "name = \"profile\"\nversion = \"0.1.0\"\nrole = \"handler\"\n\
+[route]\nmethod = \"PUT\"\npath = \"/profile\"\nspec = \"docs/profile-spec.md\"\n\
+canaries = ['{\"display_name\":\"Joaco\",\"name\":\"joaco\"}']\n";
+
+const PROFILE_CANARIES: &str = "canaries = ['{\"display_name\":\"Joaco\",\"name\":\"joaco\"}']";
+
+#[test]
+fn handler_manifest_declares_its_route() {
+    let manifest = Manifest::from_toml_str(PROFILE).unwrap();
+    assert_eq!(manifest.route.unwrap().id().to_string(), "PUT /profile");
+}
+
+#[test]
+fn manifest_refuses_invalid_routes() {
+    for (from, to) in [
+        ("\"PUT\"", "\"GET\""),
+        ("\"/profile\"", "\"/health\""),
+        ("\"/profile\"", "\"/admin\""),
+        ("\"/profile\"", "\"/a/b\""),
+        ("\"/profile\"", "\"profile\""),
+        ("role = \"handler\"", "role = \"guard\""),
+        (PROFILE_CANARIES, "canaries = []"),
+        (PROFILE_CANARIES, "canaries = ['[1]']"),
+    ] {
+        let raw = PROFILE.replace(from, to);
+        assert!(Manifest::from_toml_str(&raw).is_err(), "{to}");
+    }
+}
+
+#[test]
+fn route_id_parses_only_its_canonical_form() {
+    assert!("PUT /profile".parse::<RouteId>().is_ok());
+    for bad in ["put /profile", "/profile", "PUT  /profile", "GET /profile", "PUT /admin", ""] {
+        assert!(bad.parse::<RouteId>().is_err(), "{bad:?}");
+    }
 }
