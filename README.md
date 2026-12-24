@@ -3,6 +3,8 @@
 [![CI](https://github.com/cangrejometralleta/modwarden/actions/workflows/ci.yml/badge.svg)](https://github.com/cangrejometralleta/modwarden/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
+[Español](README.es.md)
+
 **modwarden is an HTTP host that patches its own vulnerabilities live, without downtime and without trusting an AI to enforce security.**
 
 It runs request handlers as sandboxed WebAssembly modules. When a handler is exploited, an off-path AI agent writes a small Wasm *guard* that blocks the attack. The host checks that guard with deterministic rules and then swaps it into the running service. Valid requests keep flowing the whole time.
@@ -51,7 +53,7 @@ modwarden keeps the LLM out of the request path, so requests cost no LLM calls. 
 3. **Detect.** The deterministic monitor ([`docs/monitor-rules.md`](docs/monitor-rules.md)) quarantines misbehaving guards. For a handler exploit such as `sensitive-kv`, it raises an alert and keeps the handler online. Alerts for the same rule are coalesced into one LLM call.
 4. **Synthesize.** The postmortem agent receives the alert, the trace, the spec, and the handler source. It returns a report and the source of a zero-capability guard (`role = "guard"`, no `net`, no `kv`).
 5. **Verify.** The guard is built, then must pass static admission, the Wasmtime behavioral gate, and the LLM reviewer.
-6. **Hot-swap.** The pipeline is rebuilt as version `N+1` and the `Arc` pointer is swapped atomically. In-flight requests finish on version `N` and new ones use `N+1`, so no connection is dropped.
+6. **Hot-swap.** The pipeline is rebuilt as version `N+1` (either by prepending a guard or by replacing the admitted handler via `PUT /admin/pipeline/handler`) and the `Arc` pointer is swapped atomically. In-flight requests finish on version `N` and new ones use `N+1`, so no connection is dropped.
 
 ```mermaid
 flowchart TB
@@ -93,7 +95,7 @@ Measured against local **Ollama `qwen2.5-coder:7b`**.
 | Phase | Pipeline | Continuous valid traffic | Exploit behavior | Why |
 |---|---|---|---|---|
 | **1. Exposure window** (`t = 0s .. 155s`) | `v1` (`guards: []`) | **`4,900` OK / `0` failed** | **Propagates (`200 OK`)** while the LLM synthesizes | `sensitive-kv` keeps the handler online (no self-inflicted DoS); **24 alerts across 8 exploits coalesce into 1 LLM call** |
-| **2. Atomic hot-swap** (`t = 155.3s`) | **`v1 → v2`** (`["hello-input-guard"]`) | **0 dropped requests** | Cutover in nanoseconds | The guard (`wasm32-wasip2`) is precompiled and verified (`wasmparser` + `qwen2.5-coder:7b` review) *before* the `Arc` pointer swaps |
+| **2. Atomic hot-swap** (`t = 155.3s`) | **`v1 → v2`** (`["hello-input-guard"]`) | **0 dropped requests** | Cutover in nanoseconds | The guard (`wasm32-wasip2`) is precompiled, pre-linked (`ModulePre`), and verified (`wasmparser` + `qwen2.5-coder:7b` review) *before* the `Arc` pointer swaps |
 | **3. Mitigated** (`t > 155.3s`) | `v2` (`["hello-input-guard"]`) | **`4,930` OK / `0` failed (0% downtime)** | **Blocked (`400 Bad Request`)** | The guard rejects malicious input in Wasm (`<1 ms`, zero LLM on the hot path); `hello` is never invoked |
 | **4. If the AI patch fails or is malicious** | Stays at `v1` | **Service stays UP (`0` failed)** | **Continues propagating** until a valid patch or human review | Prompt-injected guards (for example, one requesting `net`) are deterministically rejected at static admission: no privilege escalation, no crash |
 
@@ -103,13 +105,13 @@ Measured against local **Ollama `qwen2.5-coder:7b`**.
 
 **Requirements:** Rust stable ≥ 1.82 and `rustup target add wasm32-wasip2`.
 
-### 1. Run the test suite (105 integration tests)
+### 1. Run the test suite (108 integration tests)
 
 ```bash
 cargo test --all
 ```
 
-Covers manifest policy, Wasm fuel/memory/timeout limits, deny-by-default `net`/`kv`/`log` capabilities, static `wasmparser` guard inspection, SHA-256 run gates, OpenAI/Claude/Gemini/Ollama providers, deterministic monitor rules, zero-downtime live pipeline swaps, event-driven auto-remediation coalescing, pre-build `guard_name`/host-macro security checks, and the prompt-injection shield and behavioral gate.
+Covers manifest policy, Wasm fuel/memory/timeout limits, deny-by-default `net`/`kv`/`log` capabilities, static `wasmparser` guard inspection, SHA-256 run gates, OpenAI/Claude/Gemini/Ollama providers, deterministic monitor rules, zero-downtime live swaps of guards and handlers behind the `ModuleHost` port, event-driven auto-remediation coalescing, pre-build `guard_name`/host-macro security checks, and the prompt-injection shield and behavioral gate.
 
 ### 2. Live attack and real-LLM patch (`Ollama` / `OpenAI` / `Claude` / `Gemini`)
 
@@ -209,20 +211,20 @@ Guest components run with zero WASI filesystem, network, or env inheritance, bou
 
 | Path | Contents |
 |---|---|
-| `src/` | The host: runtime, admission, monitor, postmortem, remediation, shield, HTTP server, LLM providers (`llm/`, `ollama.rs`) |
+| `src/` | The host: `app/` (`ModuleHost` provider and decoupled service), `runtime/` (Wasmtime adapter), admission, monitor, postmortem, remediation, shield, HTTP server, LLM providers (`llm/`, `ollama.rs`) |
 | `wit/modwarden.wit` | The Wasm interface: one interface per capability (`net`, `kv`, `log`) and the `run(input) -> result<string, string>` export |
 | `guests/` | Wasm modules: `hello` (the intentionally vulnerable service), `_template`, and fixtures used by tests and demos (`exfil`, `fetcher`, `membomb`, `spin`, `undeclared`) |
-| `tests/` | Integration tests, including the prompt-injection suite and the seeded contract fuzzer |
+| `tests/` | Unified integration tests, including the prompt-injection suite and the seeded contract fuzzer |
 | `demo/` | PowerShell and Bash scripts for the live and offline demos |
 | `docs/` | Design, monitor rules, spec, OpenAPI specs, and the recorded attack trace and evidence |
 
 ## Documentation
 
-- [`docs/design.md`](docs/design.md) — Architecture, capability model, admission pipeline, and resource limits
+- [`docs/design.md`](docs/design.md) — Architecture, capability model, admission pipeline, hot replacement, and resource limits
 - [`docs/live-attack-recovery-trace.md`](docs/live-attack-recovery-trace.md) — Exact exploit HTTP request, host event trace, exposure-window telemetry, and [`qwen2.5-coder:7b` evidence bundle](docs/evidence/ollama-qwen2.5-coder-7b/)
 - [`docs/monitor-rules.md`](docs/monitor-rules.md) — Deterministic monitor rules (`denied-call`, `traps`, `novel-target`, `sensitive-kv`, `memory-anomaly`, `taint-sink`, `disclosure`)
 - [`docs/hello-spec.md`](docs/hello-spec.md) — Formal invariants (`I1`–`I4`) for the vulnerable `guests/hello` service
-- [`docs/build-and-test-performance.md`](docs/build-and-test-performance.md) — Build, linker, and `target/` footprint benchmarks (`43.3s → 6.5s` incremental builds)
+- [`docs/build-and-test-performance.md`](docs/build-and-test-performance.md) — Build, linker, `ModulePre`, and `target/` footprint benchmarks (`43.3s → 6.5s` incremental builds)
 
 ## Inspiration and related work
 

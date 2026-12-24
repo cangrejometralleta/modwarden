@@ -1,10 +1,12 @@
 # Build, Test, and `target/` Disk Usage Investigation
 
+[Español](build-and-test-performance.es.md)
+
 Measured on `main` (`x86_64-pc-windows-msvc`, `rustc 1.100.1`, `cargo 1.100.1`, 6 logical cores, `[profile.dev] debug = "line-tables-only"`).
 
 ## 1. Executive Summary
 
-- **Test suite status:** All **105 integration tests** pass (`0` failures; **95** at the time of the initial benchmark below, plus **10** security/fuzzing tests added in `2f1bb46`..`0803664`; `src/lib.rs`, `src/main.rs`, and doc-tests each contain `0` tests).
+- **Test suite status:** All **108 integration tests** pass (`0` failures; **95** at the time of the initial benchmark below, plus **13** security, contract-fuzzing, `ModuleHost` port, and hot-replacement tests added since `2f1bb46`; `src/lib.rs`, `src/main.rs`, and doc-tests each contain `0` tests).
 - **Applied optimizations & measured before/after impact (95-test baseline):**
 
 | Metric | Before | After | Improvement |
@@ -54,9 +56,9 @@ Touching a single source file recompiles `modwarden` (`lib`) in **1.9s** (`1.1s`
 
 ---
 
-## 3. Test Execution Breakdown (`25.6s` warm)
+## 3. Test Execution Breakdown (`25.6s` initial warm run)
 
-Per-suite execution time inside `cargo test --all`:
+Per-suite execution time inside `cargo test --all`, before the harness was unified:
 
 | Test binary | Tests | `libtest` time | Primary bottleneck |
 |---|---:|---:|---|
@@ -113,20 +115,11 @@ However, there **is** an unbounded artifact leak inside `guests/target/`:
 
 ## 5. Recommended Remediation Plan (Ordered by ROI)
 
-1. **Reclaim ~25+ GB immediately (`cargo clean` or `cargo sweep`):**
-   - A one-time `cargo clean -p modwarden` (or full `cargo clean` before applying profile/feature changes below) drops `target/` from **30.86 GB** down to **~1.5–4.3 GB**.
-2. **Low-risk Cargo & linker configuration (no architecture changes):**
-   - Enable `rust-lld` on Windows MSVC in `.cargo/config.toml` (`linker = "rust-lld.exe"`) — cuts Windows linking and PDB write times by ~3x–5x.
-   - Set `test = false` on `[[bin]] modwarden` and `doctest = false` on `[lib]` (until unit/doc tests exist) to drop two empty binary targets.
-   - Add `[profile.dev.package.cranelift-codegen] opt-level = 2` (and `regalloc2`) in `Cargo.toml` so Wasm JIT compilation during tests runs 5x–10x faster.
-   - Trim `wasmtime` and `wasmtime-wasi` features (`default-features = false`, keeping only synchronous `cranelift`, `runtime`, `component-model`, `std`, and WASI `p2`) — cuts cold CI builds dramatically.
-   - Replace `httpmock` in `[dev-dependencies]` with a lightweight in-process `tokio::net::TcpListener` / `axum` test helper to drop `async-std` and `hyper 0.14`.
-3. **Consolidate `tests/*.rs` into 1–2 integration test binaries:**
-   - Grouping the 15 `tests/*.rs` files as submodules of a single `tests/integration.rs` (plus optional `tests/cli.rs`) cuts incremental link targets from **18 binaries to 2–3**, reduces steady-state `target/debug` size from **~4.3 GB to ~0.9 GB**, and runs `ensure_guests_built()` **once** instead of 12 times.
-4. **Workspace split (`modwarden-core` / `modwarden-monitor` vs. `modwarden-host`):**
-   - Extracting pure deterministic crates (`manifest`, `events`, `detectors`, `monitor`, `admission::inspect`, `admission::store`, `wire`, `faults`) out of the `wasmtime`/`axum` host crate ensures edits and tests in monitor/policy code compile and run in **~1–2s** with ~20 MB binaries instead of ~250 MB Wasmtime binaries.
-5. **Stop `guests/target` guard accumulation:**
-   - Give synthesized guard `Cargo.toml` a constant package name (or per-test isolated copy/cleanup) so `guests/target` stays bounded across unlimited postmortem runs.
+1. **Reclaim ~25+ GB immediately (`cargo clean` or `cargo sweep`):** applied (`30.86 GB → 2.24 GB`).
+2. **Low-risk Cargo & linker configuration:** applied (`rust-lld.exe` in `.cargo/config.toml`, `test = false` on `[[bin]]`, `doctest = false` on `[lib]`, `[profile.dev.package.cranelift-codegen] opt-level = 2`, and trimmed features in `wasmtime` / `wasmtime-wasi` / `axum`). Optional, still pending: replace `httpmock` in `[dev-dependencies]` with a lightweight `tokio` listener.
+3. **Consolidate `tests/*.rs` into a single `tests/integration.rs` binary:** applied (`19 → 3` targets, `ensure_guests_built` runs only `1` time).
+4. **Future workspace split (`modwarden-core` vs. `modwarden-host`):** `src/app/` is now fully decoupled behind the `ModuleHost` port (`0` `wasmtime`/`axum` imports), so the boundary is ready if it is ever extracted into its own crate.
+5. **Bound `guests/target` with a constant package name in `build_guard_crate`.**
 
 ---
 

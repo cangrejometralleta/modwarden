@@ -52,8 +52,7 @@ pub enum RunError {
 pub struct PreparedModule {
     pub manifest: Manifest,
     pub wasm_sha256: String,
-    #[allow(dead_code)]
-    pub(crate) component: Component,
+    pub component: Component,
     module_pre: ModulePre<HostState>,
 }
 

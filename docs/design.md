@@ -1,5 +1,7 @@
 # modwarden — Design (POC v0.1)
 
+[Español](design.es.md)
+
 A runtime and live HTTP host for dynamically loaded, LLM-assisted WebAssembly modules watched by a deterministic guardian. The core principle: **the AI judges and synthesizes, it does not enforce the rules**. Enforcement is deterministic at the Wasm host boundary; the LLM only reviews modules at admission, diagnoses incidents during postmortem, and proposes guard modules that must still pass hard capability gates before hot-attaching with zero downtime.
 
 ## Problem
@@ -38,7 +40,7 @@ flowchart TB
 
 ### Why WebAssembly (instead of eBPF or containers)
 
-A Wasm component has zero ambient authority: every side effect (network, key-value storage, logging) crosses an explicit host function import. The host **is** the observation and enforcement boundary, requiring no eBPF or OS-specific sidecars, and running identically on Windows and Linux. Pre-compiled `wasmtime::component::Component` artifacts are also cheap to instantiate per request and trivial to swap atomically behind an `Arc`.
+A Wasm component has zero ambient authority: every side effect (network, key-value storage, logging) crosses an explicit host function import. The host **is** the observation and enforcement boundary, requiring no eBPF or OS-specific sidecars, and running identically on Windows and Linux. Pre-compiled artifacts (`Component` + `ModulePre<HostState>`) are also cheap to instantiate per request and trivial to swap atomically behind an `Arc`.
 
 ## Core Components
 
@@ -46,16 +48,18 @@ A Wasm component has zero ambient authority: every side effect (network, key-val
 2. **Manifest (`module.toml`)**: Name, `role` (`"handler"` or `"guard"`, default `"handler"`), version, declared capabilities (`net.allow`, `kv.namespace`, `log`), and resource limits (`fuel`, `memory_mib`, `timeout_ms`). Anything undeclared is denied. Modules with `role = "guard"` are forbidden by static policy from declaring `net` or `kv`.
 3. **WIT (`wit/modwarden.wit`)**: One interface per capability (`net`, `kv`, `log`) and a uniform export `run(input: string) -> result<string, string>`.
    - In a pipeline `[guard_1, ..., guard_k, handler]`, each guard receives `input` and either returns `Ok(next_input)` to pass downstream or `Err(reason)` to short-circuit with `400 Bad Request`. The final handler returns `Ok(greeting)` (`200 OK`) or `Err(err)`.
-4. **Runtime (`wasmtime` Component Model)**: Enforces per-execution fuel, memory limit (`ResourceLimiter`), and wall-clock timeout via epoch interruption. Links an empty WASI context (no preopens, no network, no env, no stdio inheritance) strictly so Rust `std` initializes.
+4. **Runtime (`wasmtime` Component Model) and `ModuleHost` port (`src/app/providers.rs`)**:
+   - The application layer (`src/app/`) declares the `ModuleHost` port and the plain `LoadedModule` record, importing no `wasmtime` or `axum` types.
+   - The `WasmModuleHost` adapter (`src/runtime/host_wasm.rs`) and `Runtime` (`src/runtime/mod.rs`) build a single `Linker<HostState>` per engine, pre-resolve `ModulePre<HostState>` when each module is loaded, and enforce per-execution fuel, memory (`ResourceLimiter`), and wall-clock timeout via epoch interruption. The WASI context is empty (no preopens, no network, no env, no stdio inheritance), linked strictly so Rust `std` initializes.
 5. **Capabilities**: Each host import validates the call against `Manifest`, executes or denies it, and emits an audited `Event` (`CapCall`, `Trap`, `Finished`). `net.http-get` enforces exact host/port matching via `url::Url`, disables redirects, and caps response size.
 6. **Admission**:
    - **(a) Hard static check**: inspects `.wasm` component imports via `wasmparser` against `module.toml` (and enforces that `role = "guard"` has `net == None && kv == None`).
-   - **(b) Local LLM Reviewer (Ollama)**: receives source and manifest inside strict data delimiters (`<<<SOURCE ... SOURCE>>>`) and returns structured JSON (`Approve | Flag | Reject`). The reviewer can only restrict, never grant capabilities. Reviewer errors or malformed JSON fail closed to `Flag`.
+   - **(b) LLM Reviewer (Ollama / cloud APIs)**: receives source and manifest inside strict data delimiters with a nonce (`<<<SOURCE_<nonce> ... <nonce>_SOURCE>>>`) and returns structured JSON (`Approve | Flag | Reject`). The reviewer can only restrict, never grant capabilities. Reviewer errors or malformed JSON fail closed to `Flag`.
    - Admission records bind the SHA-256 of both `module.wasm` and `module.toml`. Unadmitted or tampered binaries cannot run.
 7. **Live HTTP Server & Zero-Downtime Pipeline (`modwarden serve`)**:
-   - Serves `GET /health` and `POST /hello`, plus local admin endpoints (`GET /admin/pipeline`, `POST /admin/pipeline/guards`) bound to localhost.
-   - Holds the active compiled pipeline in an atomic `Arc<RwLock<Arc<PipelineSnapshot>>>` (cloned per request in nanoseconds, never held across Wasm execution).
-   - When a new guard is admitted and attached, the server pre-compiles and validates the `Component` off the hot path, builds a new `PipelineSnapshot` (`version + 1`), and atomically swaps the `Arc`. In-flight requests complete on version `N`; new requests immediately traverse version `N + 1` with **zero dropped connections**.
+   - Serves `GET /health` and `POST /hello`, plus local admin endpoints (`GET /admin/pipeline`, `POST /admin/pipeline/guards` to prepend an admitted guard, and `PUT /admin/pipeline/handler` to hot-replace the primary handler, clearing the previous patch's guards) bound to localhost.
+   - Holds the active compiled pipeline in a `RwLock<Arc<PipelineSnapshot>>` (cloned per request in nanoseconds, never held across Wasm execution).
+   - When a guard is attached or the handler replaced, the server compiles and pre-links `ModulePre` outside the lock, builds a new `PipelineSnapshot` (`version + 1`), and atomically swaps the `Arc`. In-flight requests complete on version `N`; new requests immediately traverse version `N + 1` with **zero dropped connections**.
 8. **Monitor & Quarantine vs. Postmortem**:
    - Deterministic rules evaluate every run's audit events:
      - `denied-call` (High): any `CapCall { decision: Denied }`. Quarantines rogue modules (and detaches a quarantined guard automatically).
@@ -78,9 +82,9 @@ A Wasm component has zero ambient authority: every side effect (network, key-val
 ## Key Design Decisions
 
 - **Fail closed**: No admission record means no execution. Reviewer failures yield `Flag`, never `Approve`. Guard modules can never request `net` or `kv`, even if the postmortem LLM is prompt-injected by attacker input in the logs.
-- **Zero LLM on the hot path**: Requests execute pure compiled Wasm components. The LLM runs asynchronously during admission and postmortem only.
-- **Zero downtime on remediation**: Pre-compilation (`Engine::precompile` / `Component::from_binary`) happens before acquiring the brief pointer-swap lock; active requests hold an `Arc<PipelineSnapshot>` and are never interrupted.
-- **Local-first & offline-testable**: Uses local Ollama (`http://localhost:11434`) in production/interactive runs, with deterministic trait implementations (`FakeReviewer`, `ScriptedPostmortem`) so the entire exploit → postmortem → zero-downtime live-patch loop is verifiable in CI without external GPUs.
+- **Zero LLM on the hot path**: Requests execute only compiled, pre-linked Wasm components (`ModulePre`). The LLM runs asynchronously during admission and postmortem only.
+- **Zero downtime on remediation or replacement**: Compilation and pre-linking happen outside the lock; the version change is an atomic `Arc` pointer write. Active requests hold an `Arc<PipelineSnapshot>` and are never interrupted.
+- **Local-first & offline-testable**: Works with local Ollama (`http://localhost:11434`) or cloud APIs, with deterministic implementations (`FakeReviewer`, `SpecGuardPostmortem`, `FakeModuleHost`) so the entire exploit → postmortem → zero-downtime live-patch loop is verifiable in CI without external GPUs.
 
 ## Default Limits (POC, configurable)
 
@@ -89,7 +93,7 @@ A Wasm component has zero ambient authority: every side effect (network, key-val
 | Fuel per module execution | `10_000_000` |
 | Memory per instance | `64` MiB |
 | Timeout per execution | `2000` ms |
-| Max HTTP response body | `1` MiB |
+| Max HTTP request/response body | `1` MiB |
 | Max KV value size | `64` KiB |
 | Baseline learning runs | `5` |
 | Default Ollama model | `qwen2.5-coder:7b` |

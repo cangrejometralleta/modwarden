@@ -1,5 +1,7 @@
 # Monitor rules and triggers
 
+[Español](monitor-rules.es.md)
+
 `Monitor` (`src/monitor.rs`) watches every module run and applies a fixed set of **rules**. Rules are
 deterministic: they look only at what the host observed (capability calls, traps, resource use, the
 request input and the response). No LLM decides whether a rule fires. The LLM only comes in afterwards,

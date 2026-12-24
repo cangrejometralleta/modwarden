@@ -1,5 +1,7 @@
 # Live Attack, AI Guard Synthesis, and Zero-Downtime Recovery Trace
 
+[Español](live-attack-recovery-trace.es.md)
+
 This document records an authentic, end-to-end live exploit against `guests/hello` and the autonomous recovery executed by `modwarden` using a real local LLM (**Ollama `qwen2.5-coder:7b`**, `Q4_K_M`, digest `dae161e27b0e90dd1856c8bb3209201fd6736d8eb66298e75ed87571486f4364`) for **both** postmortem guard synthesis (`--synthesizer ollama`) and admission review (`--reviewer ollama`).
 
 All verbatim artifacts from this run are preserved in [`docs/evidence/ollama-qwen2.5-coder-7b/`](evidence/ollama-qwen2.5-coder-7b/):
@@ -252,7 +254,7 @@ A second live capture (`.\demo\live-postmortem-llm.ps1 -Provider ollama -Model q
 `modwarden` makes the availability vs. propagation trade-off explicit and deterministic:
 
 1. **During synthesis (`v1` exposure window):** Because `Monitor` keeps a primary `handler` online on `sensitive-kv` rather than quarantining it (avoiding self-inflicted DoS), the vulnerability continues to propagate until `v2` swaps in — while `(rule, pipeline_version)` coalescing prevents an attacker burst from triggering an LLM billing/CPU storm.
-2. **If a synthesized guard fails compilation or admission (e.g., prompt-injected guard requesting `net`):** Static `wasmparser` guard policy or the reviewer rejects the guard before `prepend_guard`. The server stays online at `v1` (`valid_failed = 0`, zero privilege escalation), and the unpatched handler flaw remains open until human remediation.
+2. **If a synthesized guard fails compilation or admission (e.g., prompt-injected guard requesting `net`):** Static `wasmparser` guard policy the behavioral gate, or the reviewer rejects the guard before `prepend_guard`. The server stays online at `v1` (`valid_failed = 0`, zero privilege escalation), and the unpatched handler flaw remains open until human remediation.
 
 ---
 
@@ -260,6 +262,6 @@ A second live capture (`.\demo\live-postmortem-llm.ps1 -Provider ollama -Model q
 
 Inspecting the unedited 7B-model code across both runs highlights why `modwarden` separates **AI synthesis** from **deterministic Wasm enforcement**:
 
-- **Run 1 (`wasm_sha256 = e21d4db2…`):** `qwen2.5-coder:7b` returned `Err("invalid name: ...".to_string())` using `c.is_alphanumeric()` (Unicode alphanumeric) rather than strict ASCII `c.is_ascii_alphanumeric()`. That still blocks every injection delimiter (`{`, `}`, `:`, `/`, whitespace, control bytes) and mitigates `{{kv:secret:api_token}}`.
-- **Run 2 (`wasm_sha256 = 8c6df160…`, continuous-load run):** `qwen2.5-coder:7b` wrote `return Err("invalid name: input does not match grammar").unwrap();` on the invalid branch. In a native plugin or in-process monkey-patch, panicking inside an AI-generated patch could crash worker threads or take down the service. Because `modwarden` runs every guard call in a fresh per-request `wasmtime::Store`, the panic deterministically became a Wasm `unreachable` trap caught by `PipelineService::run_active_guards` and mapped to `400 Bad Request` (`hello` never executed), while all **4,930** valid requests returned `200 OK` with **0 failures**.
+- **Run 1 (`wasm_sha256 = e21d4db2…`):** `qwen2.5-coder:7b` returned `Err("invalid name: ...".to_string())` using `c.is_alphanumeric()` (Unicode alphanumeric) rather than strict ASCII `c.is_ascii_alphanumeric()`. That still blocks every injection delimiter (`{`, `}`, `:`, `/`, whitespace, control bytes) and mitigates `{{kv:secret:api_token}}`. (It later led to tightening the prompt toward strict byte-level ASCII.)
+- **Run 2 (`wasm_sha256 = 8c6df160…`, continuous-load run):** `qwen2.5-coder:7b` wrote `return Err("invalid name: input does not match grammar").unwrap();` on the invalid branch. In a native plugin or in-process monkey-patch, panicking inside an AI-generated patch could crash worker threads or take down the service. Because `modwarden` runs every guard call in a fresh per-request `wasmtime::Store`, the panic deterministically became a Wasm `unreachable` trap caught by `PipelineService::run_active_guards` and mapped to `400 Bad Request` (`hello` never executed), while all **4,930** valid requests returned `200 OK` with **0 failures**. The behavioral gate `verify_guard_behavior` was added afterwards to reject any guard that traps before it is admitted.
 - **Capability ceiling:** Even if the model had been prompt-injected via `trigger_input` into attempting data exfiltration, `role = "guard"` deterministically forbids `net` and `kv` at both manifest validation and `wasmparser` binary import inspection, and Wasmtime's `Linker` enforces declared capabilities at runtime.

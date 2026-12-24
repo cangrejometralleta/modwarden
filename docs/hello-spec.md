@@ -1,5 +1,7 @@
 # Hello World Service Specification (`hello-v1`)
 
+[Español](hello-spec.es.md)
+
 This specification defines the functional and security contract for the `hello` service hosted by `modwarden`. In the POC, the initial `guests/hello` WebAssembly module intentionally contains an input-handling flaw against this spec so that an attack can violate it, trigger deterministic monitoring, and be mitigated live by the postmortem agent with zero downtime.
 
 ## Endpoints
